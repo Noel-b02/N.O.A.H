@@ -12,7 +12,7 @@
 
 const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://localhost:11434/api/generate";
 
-export async function callOllamaModel(prompt: string, numPredict: number, model: string, timeoutMs = 60000): Promise<string> {
+export async function callOllamaModel(prompt: string, numPredict: number, model: string, timeoutMs = 60000, temperature = 0.3): Promise<string> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -30,7 +30,7 @@ export async function callOllamaModel(prompt: string, numPredict: number, model:
         // out mid-thought — matching the nested callOllama() in /api/chat,
         // which passes this explicitly for the same reason.
         think: false,
-        options: { num_predict: numPredict, num_ctx: 16384, temperature: 0.3 }
+        options: { num_predict: numPredict, num_ctx: 16384, temperature }
       })
     });
     if (!res.ok) throw new Error(`Ollama connection failed: HTTP ${res.status} ${await res.text().catch(() => "")}`.trim());

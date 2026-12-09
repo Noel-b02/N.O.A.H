@@ -175,6 +175,19 @@ interface PendingPrintJob {
 let pendingPrintJob: PendingPrintJob | null = null;
 const PENDING_PRINT_EXPIRY_MS = 10 * 60 * 1000;
 
+// A personal detail Noah noticed in conversation and asked "want me to
+// remember that?" about (see suggestMemoryFact). Only one at a time; a yes
+// saves it, a no or any unrelated message drops it.
+interface PendingMemorySuggestion {
+  key: string;
+  value: string | number;
+  phrase: string;   // "your sister's name is Amy" — used in the question and the confirmation
+  createdAt: number;
+}
+let pendingMemorySuggestion: PendingMemorySuggestion | null = null;
+const PENDING_MEMORY_EXPIRY_MS = 10 * 60 * 1000;
+// key=value pairs the user said no to — not offered again this run.
+const declinedMemorySuggestions = new Set<string>();
 
 function loadHistory(): string[] {
   try {
@@ -504,6 +517,116 @@ function loadMemory(): string {
     console.error("Failed to load memory:", err);
     return "{}";
   }
+}
+
+// --- Picking up personal details in conversation (ask first) ---
+// Cheap first pass so the extra model call only runs on messages that talk
+// about the user's own life ("my sister...", "I work at...", "I'm allergic").
+const PERSONAL_DETAIL_HINT_PATTERN = /\b(my|mine|our|i'?m|i am|i'?ve|we'?re|we have|i\s+(just\s+|recently\s+|finally\s+)?(have|had|was|work|live|moved|got|started|joined|left|quit|bought|adopted|married|graduated|turned|own|drive|study|play|like|love|hate|prefer|can'?t (eat|stand)))\b/i;
+const MEMORY_FACT_KEY_PATTERN = /^[a-z][a-z0-9_]{0,59}$/;
+
+function readMemoryFacts(): Record<string, unknown> {
+  try {
+    const facts = JSON.parse(fs.readFileSync(MEMORY_FILE, "utf8")).facts;
+    return facts && typeof facts === "object" ? facts : {};
+  } catch {
+    return {};
+  }
+}
+
+// Returns a fact worth asking about, or null. Never throws — a failed or
+// odd extraction just means Noah doesn't ask this time.
+// explicit = the user asked outright ("remember that ..."), so whatever they
+// asked to remember is extracted even if it's not the kind of thing Noah
+// would have offered to remember on its own.
+async function suggestMemoryFact(message: string, explicit = false): Promise<PendingMemorySuggestion | null> {
+  if (!explicit && !PERSONAL_DETAIL_HINT_PATTERN.test(message)) return null;
+
+  const facts = readMemoryFacts();
+  const responseFormat = `Reply with JSON only, no other text:
+{"remember": true, "key": "snake_case_name", "value": "the fact's value", "phrase": "short second-person phrasing, e.g. your sister's name is Amy"}
+If it updates something already known (e.g. a new job), reuse that key.`;
+
+  // An explicit request gets its own prompt rather than the "is this worth
+  // remembering?" one below — confirmed live that the judging criteria
+  // (e.g. "not temporary plans") overrode an added "the user asked"
+  // note, so "remember I've got a dentist appointment on Tuesday" was
+  // dropped.
+  const prompt = explicit
+    ? `The user asked their personal assistant to remember something. Extract exactly what they want remembered, whatever it is (including appointments and plans). Today is ${new Date().toDateString()} — turn relative dates like "Tuesday" or "next week" into a specific date in the value.
+
+Already known (JSON): ${JSON.stringify(facts)}
+
+User message: ${JSON.stringify(message)}
+
+${responseFormat}
+If there's genuinely nothing to remember in the message, reply {"remember": false}.`
+    : `You decide whether a message from the user contains a lasting personal fact about them that a personal assistant should remember long-term.
+
+Worth remembering: names of family, partners, friends and pets; their job; where they live; birthdays; allergies and dietary needs; hobbies and things they regularly do; strong lasting preferences; important ongoing commitments.
+Look for the lasting fact even when the message is mainly about a passing event. Examples:
+- "My sister's name is Amy and she's visiting next weekend" -> key "sister_name", value "Amy", phrase "your sister's name is Amy"
+- "My dog Rex just learned to sit!" -> key "dog_name", value "Rex", phrase "your dog is called Rex"
+- "Just started a new job at Microsoft" -> key "employer", value "Microsoft", phrase "you work at Microsoft"
+NOT worth remembering: temporary states or events on their own (tired today, what they're eating, this week's plans), opinions about the current topic, questions, facts about public figures, and anything already known below with the same meaning.
+
+Already known (JSON): ${JSON.stringify(facts)}
+
+User message: ${JSON.stringify(message)}
+
+Reply with JSON only, no other text. Either:
+{"remember": false}
+or
+{"remember": true, "key": "snake_case_name", "value": "the fact's value", "phrase": "short second-person phrasing, e.g. your sister's name is Amy"}
+If it updates something already known (e.g. a new job), reuse that key. Pick the single most important fact.`;
+
+  try {
+    // Temperature 0: the same message should get the same decision.
+    const raw = await callOllamaModel(prompt, 150, CHAT_MODEL, 30000, 0);
+    const jsonText = raw.match(/\{[\s\S]*\}/)?.[0];
+    if (!jsonText) {
+      console.warn("[memory] Detail extraction returned no JSON:", raw.slice(0, 200));
+      return null;
+    }
+    const parsed = JSON.parse(jsonText);
+    if (parsed.remember !== true) {
+      console.log("[memory] No lasting personal detail in this message.");
+      return null;
+    }
+
+    const key = String(parsed.key ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+    const rawValue = typeof parsed.value === "number" ? parsed.value : String(parsed.value ?? "").trim();
+    const phrase = String(parsed.phrase ?? "").trim().replace(/[.!?]+$/, "");
+    if (!MEMORY_FACT_KEY_PATTERN.test(key) || rawValue === "" || !phrase) return null;
+    if (String(rawValue).length > 300 || phrase.length > 200) return null;
+
+    // Already known with the same value, or turned down before — don't ask.
+    if (key in facts && String(facts[key]).toLowerCase() === String(rawValue).toLowerCase()) return null;
+    if (!explicit && declinedMemorySuggestions.has(`${key}=${String(rawValue).toLowerCase()}`)) return null;
+
+    return { key, value: rawValue, phrase, createdAt: Date.now() };
+  } catch (err: any) {
+    console.warn("[memory] Detail extraction failed (skipping):", err.message);
+    return null;
+  }
+}
+
+// Saves an accepted suggestion straight into memory.json — the user's "yes"
+// is the approval, so no draft/diff step. Refuses while a drafted
+// self-modification of memory.json is waiting for approval, so the two
+// can't overwrite each other.
+function saveMemoryFact(key: string, value: string | number): boolean {
+  if (pendingFiles.includes(MEMORY_FILE)) return false;
+  let json: any = {};
+  try {
+    json = JSON.parse(fs.readFileSync(MEMORY_FILE, "utf8"));
+  } catch {
+    // Missing or unreadable — start a fresh file.
+  }
+  json.facts = json.facts && typeof json.facts === "object" ? json.facts : {};
+  json.facts[key] = value;
+  writeFile(MEMORY_FILE, JSON.stringify(json, null, 2));
+  return true;
 }
 
 function runGitCommand(args: string[]): string {
@@ -2627,6 +2750,37 @@ app.post('/api/chat', async (req, res) => {
     // print survives unrelated small talk rather than being force-consumed.
   }
 
+  // Answer to "want me to remember that ...?" (see suggestMemoryFact).
+  // Unlike a pending print, anything other than a clear yes/no drops the
+  // suggestion — moving on to something else is taken as "no".
+  const MEMORY_YES_PATTERN = /^\s*(y(es|eah|ep|up)?|sure( thing)?|ok(ay)?|please( do)?|yes,? please|go (for it|ahead)|do it|remember (it|that)|definitely|of course|absolutely)\s*[.!]*\s*$/i;
+  const MEMORY_NO_PATTERN = /^\s*(no|nope|nah|no,? thanks?( you)?|don'?t|please don'?t|no need|forget (it|that)|skip( it)?|not really)\s*[.!]*\s*$/i;
+  if (pendingMemorySuggestion) {
+    const suggestion = pendingMemorySuggestion;
+    pendingMemorySuggestion = null;
+    const fresh = Date.now() - suggestion.createdAt <= PENDING_MEMORY_EXPIRY_MS;
+    const isYes = fresh && MEMORY_YES_PATTERN.test(message);
+    const isNo = fresh && MEMORY_NO_PATTERN.test(message);
+
+    if (isYes || isNo) {
+      let reply: string;
+      if (isYes) {
+        reply = saveMemoryFact(suggestion.key, suggestion.value)
+          ? `Got it — I'll remember that ${suggestion.phrase}.`
+          : "I can't save that right now — there's a drafted memory change waiting for your approval. Approve or discard it, then tell me again.";
+        console.log(`[memory] Saved picked-up fact ${suggestion.key} = ${JSON.stringify(suggestion.value)}`);
+      } else {
+        declinedMemorySuggestions.add(`${suggestion.key}=${String(suggestion.value).toLowerCase()}`);
+        reply = "No problem, I won't remember that.";
+      }
+      conversationHistory.push(`User${channelTag}: ${message}`);
+      conversationHistory.push(`Assistant${channelTag}: ${reply}`);
+      saveHistory();
+      requestInFlight = false;
+      return res.json({ response: reply, hasProposedChanges: false });
+    }
+  }
+
   conversationHistory.push(`User${channelTag}: ${message}`);
   saveHistory();
 
@@ -2701,6 +2855,30 @@ app.post('/api/chat', async (req, res) => {
   );
 
   console.log( "WANTS MODIFICATION:", wantsModification );
+
+  // "Remember that my favourite colour is green" — a fact about the user,
+  // not a change to Noah's personality. Saved straight into memory.json
+  // (the request itself is the approval), the same way an accepted
+  // ask-first suggestion is. The git draft/approve flow below refused these
+  // whenever the project had uncommitted changes, and memory.json is
+  // gitignored anyway, so the draft never showed the change in its diff.
+  // Personality changes, and anything the extractor can't turn into a
+  // fact, still fall through to that flow unchanged.
+  const EXPLICIT_REMEMBER_PATTERN = /\b(remember|memori[sz]e|make a note|note (that|down)|keep in mind that)\b/i;
+  const PERSONALITY_TARGET_PATTERN = /\b(personality|yourself|your (tone|style|name|voice|behaviou?r|responses?|replies))\b/i;
+  if (wantsModification && EXPLICIT_REMEMBER_PATTERN.test(message) && !PERSONALITY_TARGET_PATTERN.test(message)) {
+    const fact = await suggestMemoryFact(message, true);
+    if (fact) {
+      const reply = saveMemoryFact(fact.key, fact.value)
+        ? `Got it — I'll remember that ${fact.phrase}.`
+        : "I can't save that right now — there's a drafted memory change waiting for your approval. Approve or discard it, then tell me again.";
+      console.log(`[memory] Explicit remember: ${fact.key} = ${JSON.stringify(fact.value)}`);
+      conversationHistory.push(`Assistant${channelTag}: ${reply}`);
+      saveHistory();
+      requestInFlight = false;
+      return res.json({ response: reply, hasProposedChanges: false });
+    }
+  }
 
   const recallDate = extractDateFromMessage(message);
   const mentionsRecall = RECALL_TRIGGER_PATTERN.test(message);
@@ -3012,6 +3190,10 @@ app.post('/api/chat', async (req, res) => {
     `Do not copy it into personality.txt.\n` +
     `Only modify memory.json when the user's requested modification target is memory.json.\n\n`+
     `The information in CURRENT MEMORY contains persistent facts and should be treated as true unless the user explicitly corrects them.\n\n` +
+    // Saving facts happens outside this reply (an explicit "remember ..."
+    // draft, or the ask-first offer appended after it) — without this the
+    // model would happily say "I'll note that" while nothing is stored.
+    (wantsModification ? "" : `Never say you have saved, noted, stored or will remember something — you can't save anything in this reply. If the user mentions a personal detail, just respond to it naturally.\n\n`) +
 
     modificationInstructions +
     searchInstructions +
@@ -4051,6 +4233,23 @@ Now generate code for this request: "${message}"`;
 
     if (silentModificationFailure) {
       console.warn("MODIFICATION REQUEST PRODUCED NO PROPOSAL — model replied without drafting a change:", aiResponse);
+    }
+
+    // Noticed a lasting personal detail in a normal chat message? Ask before
+    // remembering it (answered by the MEMORY_YES/NO check at the top of
+    // this handler). Skipped for explicit "remember ..." requests (those go
+    // through wantsModification) and while a print confirmation is pending,
+    // since both would be answered with a bare "yes". Runs on any turn that
+    // reaches here (plain chat, search/recall follow-ups, document
+    // questions) — action requests like Fusion/image generation return
+    // earlier and never get this far.
+    if (!wantsModification && !hasAnyProposal && !isPureJsonResponse && !pendingPrintJob && aiResponse.trim() && !/\[(SEARCH|MCP_TOOL):/.test(aiResponse)) {
+      const suggestion = await suggestMemoryFact(message);
+      if (suggestion) {
+        pendingMemorySuggestion = suggestion;
+        aiResponse = `${aiResponse.trim()}\n\nBy the way — want me to remember that ${suggestion.phrase}?`;
+        console.log(`[memory] Offering to remember ${suggestion.key} = ${JSON.stringify(suggestion.value)}`);
+      }
     }
 
     if (!aiResponse.includes("I cannot execute") && !aiResponse.includes("I am an AI model")) {
