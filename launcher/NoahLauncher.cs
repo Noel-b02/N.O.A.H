@@ -154,8 +154,7 @@ namespace Noah
             menu.Items.Add(quitItem);
 
             tray = new NotifyIcon();
-            try { tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
-            catch { tray.Icon = SystemIcons.Application; }
+            tray.Icon = LoadTrayIcon();
             tray.ContextMenuStrip = menu;
             tray.DoubleClick += delegate { OpenUi(); };
             tray.Visible = true;
@@ -319,12 +318,32 @@ namespace Noah
         }
 
         const int SW_RESTORE = 9;
+        const uint WM_CLOSE = 0x0010;
+        [DllImport("user32.dll")]
+        static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")]
         static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")]
         static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")]
         static extern bool IsIconic(IntPtr hWnd);
+
+        // The .ico is embedded as a resource (see build.ps1) so we can ask for the
+        // small-icon size directly — the exe's associated icon is always 32px,
+        // which Windows then shrinks blurrily for the tray.
+        static Icon LoadTrayIcon()
+        {
+            try
+            {
+                using (Stream s = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Noah.noah.ico"))
+                {
+                    if (s != null) return new Icon(s, SystemInformation.SmallIconSize);
+                }
+            }
+            catch { }
+            try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { return SystemIcons.Application; }
+        }
 
         void OpenLog()
         {
@@ -576,6 +595,14 @@ namespace Noah
 
         void Quit()
         {
+            // Close Noah's app window too — otherwise it's left open on a dead page.
+            // (Only when we own the server; a dev-terminal Noah keeps running.)
+            if (!external)
+            {
+                IntPtr w = FindUiWindow();
+                if (w != IntPtr.Zero) PostMessage(w, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            }
+
             pollTimer.Stop();
             tray.ContextMenuStrip.Enabled = false;
             SetState("stopping");
