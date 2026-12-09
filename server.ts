@@ -189,6 +189,11 @@ const PENDING_MEMORY_EXPIRY_MS = 10 * 60 * 1000;
 // key=value pairs the user said no to — not offered again this run.
 const declinedMemorySuggestions = new Set<string>();
 
+// Noah offered to benchmark these models ("Want me to run a quick test?");
+// a "yes" next turn runs it. Never set at the same time as a memory
+// suggestion, since both are answered with a bare "yes".
+let pendingBenchmarkOffer: { models: string[]; createdAt: number } | null = null;
+
 function loadHistory(): string[] {
   try {
     return JSON.parse(
@@ -1160,6 +1165,184 @@ async function runModelComparison(modelA: string, modelB: string, prompt: string
     }
   };
   return Promise.all([runOne(modelA), runOne(modelB)]);
+}
+
+// --- Speed benchmark ("which is faster, gemma or qwen?") ---
+// Unlike runModelComparison (which compares answers, in parallel), this
+// measures real generation speed, so models run one at a time — running
+// them together would make them compete for the GPU and skew the numbers.
+
+const BENCHMARK_REQUEST_PATTERN = /\b(benchmark|speed[- ]?test|tokens?\s*(per|\/)\s*s(ec(ond)?)?|t\/s|(run|do)\s+(a\s+|an\s+)?(quick\s+)?(local\s+)?(inference|speed|latency|performance)\s+test|test\s+(the\s+)?(speed|latency)|(compare|test)\b.{0,30}\b(speed|latency|performance)|(which|what)\s+(model\s+|one\s+)?(is|runs|would be)\s+faster|how\s+fast\s+(is|does|are|do|can|would)|(faster|slower|quicker)\s+than)\b/i;
+// Noah offering to run one ("Want me to run a quick test ...?"), so a
+// plain "yes" can start it.
+const BENCHMARK_OFFER_PATTERN = /\b(run|do|perform|try|want me to|shall i|should i|would you like me to|i can|i could)\b[^.?!\n]{0,80}\b(test|benchmark)\w*\b[^?\n]{0,120}\?/i;
+const BENCHMARK_PROMPT = "Explain in about 150 words how a rainbow forms.";
+const BENCHMARK_MAX_TOKENS = 200;
+const BENCHMARK_MAX_MODELS = 3;
+
+// Matches loose model mentions ("Gemma 4 12B", "qwen 9b", "qwen3.5:4b")
+// against what's actually pulled. A family name is required; a size
+// ("12b") or version ("gemma 4") narrows it down. Variants like "coder"
+// only count if named. Within a family, every model whose size was named
+// is kept ("qwen 4b vs 9b"); otherwise the single best guess, preferring
+// Noah's own models, then the smallest.
+function resolveModelMentions(text: string, pulled: PulledModel[]): string[] {
+  const lower = text.toLowerCase();
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const byFamily = new Map<string, { name: string; score: number; size: number; at: number }[]>();
+
+  for (const m of pulled) {
+    const name = m.name.toLowerCase();
+    if (/embed/.test(name)) continue;
+    const [base, tag = ""] = name.split(":");
+    const family = base.match(/^[a-z]+/)?.[0] ?? base;
+    const version = base.slice(family.length).match(/^[\d.]+/)?.[0] ?? "";
+    const variant = base.includes("-") ? base.split("-").slice(1).join(" ") : "";
+
+    let score: number;
+    let at: number;
+    const exactAt = lower.indexOf(name);
+    if (exactAt >= 0) {
+      score = 100;
+      at = exactAt;
+    } else {
+      const familyMatch = new RegExp(`\\b${esc(family)}`).exec(lower);
+      if (!familyMatch) continue;
+      if (variant && !lower.includes(variant)) continue;
+      at = familyMatch.index;
+      score = 1;
+      if (tag && tag !== "latest" && new RegExp(`\\b${esc(tag)}\\b`).test(lower)) score += 3;
+      if (version && new RegExp(`${esc(family)}[\\s-]*${esc(version)}(?![\\d.])`).test(lower)) score += 2;
+    }
+    const key = family + (variant ? `-${variant}` : "");
+    if (!byFamily.has(key)) byFamily.set(key, []);
+    byFamily.get(key)!.push({ name: m.name, score, size: m.sizeBytes, at });
+  }
+
+  const chosen: { name: string; at: number }[] = [];
+  for (const list of byFamily.values()) {
+    const named = list.filter(x => x.score >= 4);
+    if (named.length > 0) {
+      chosen.push(...named);
+      continue;
+    }
+    const best = Math.max(...list.map(x => x.score));
+    const ties = list.filter(x => x.score === best);
+    const pick = ties.find(x => x.name === CHAT_MODEL) ?? ties.find(x => x.name === CODE_MODEL) ?? ties.sort((a, b) => a.size - b.size)[0];
+    chosen.push(pick);
+  }
+  return chosen.sort((a, b) => a.at - b.at).map(x => x.name).slice(0, BENCHMARK_MAX_MODELS);
+}
+
+interface BenchmarkResult {
+  model: string;
+  tokens?: number;
+  tokensPerSec?: number;
+  loadSec?: number;
+  totalSec?: number;
+  error?: string;
+}
+
+const OLLAMA_PS_URL = OLLAMA_URL.replace(/\/api\/generate$/, "/api/ps");
+
+// Other models sitting in VRAM push the tested one partly onto the CPU —
+// seen live: gemma4:12b measured 25 tok/s with two qwen models loaded and
+// 48 tok/s without. Unloading them first makes each result fair; Noah's
+// own model just reloads on the next message.
+async function unloadOtherModels(keep: string): Promise<void> {
+  try {
+    const ps = await (await fetch(OLLAMA_PS_URL, { signal: AbortSignal.timeout(3000) })).json() as { models?: { name: string }[] };
+    for (const m of ps.models ?? []) {
+      if (m.name === keep) continue;
+      await fetch(OLLAMA_URL, {
+        method: "POST",
+        signal: AbortSignal.timeout(15000),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: m.name, keep_alive: 0 })
+      }).catch(() => {});
+    }
+  } catch {
+    // Can't see what's loaded — run anyway.
+  }
+}
+
+async function benchmarkModel(model: string): Promise<BenchmarkResult> {
+  // Models Noah doesn't normally use are unloaded straight after, so the
+  // benchmark doesn't leave VRAM tied up.
+  const isNoahModel = model === CHAT_MODEL || model === CODE_MODEL;
+  await unloadOtherModels(model);
+  const started = Date.now();
+  try {
+    const res = await fetch(OLLAMA_URL, {
+      method: "POST",
+      signal: AbortSignal.timeout(150000),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        prompt: BENCHMARK_PROMPT,
+        stream: false,
+        think: false,
+        ...(isNoahModel ? {} : { keep_alive: 0 }),
+        // Same context size Noah uses, so an already-loaded model isn't
+        // reloaded just for the test.
+        options: { num_predict: BENCHMARK_MAX_TOKENS, temperature: 0, num_ctx: 16384 }
+      })
+    });
+    if (!res.ok) throw new Error(`Ollama returned ${res.status} ${await res.text().catch(() => "")}`.trim());
+    const d = await res.json() as { eval_count?: number; eval_duration?: number; load_duration?: number };
+    if (!d.eval_count || !d.eval_duration) throw new Error("Ollama didn't report timing");
+    return {
+      model,
+      tokens: d.eval_count,
+      tokensPerSec: d.eval_count / (d.eval_duration / 1e9),
+      loadSec: (d.load_duration ?? 0) / 1e9,
+      totalSec: (Date.now() - started) / 1000
+    };
+  } catch (err: any) {
+    return { model, error: err.name === "TimeoutError" ? "timed out after 150s" : err.message };
+  }
+}
+
+function getGpuName(): string | null {
+  try {
+    return execFileSync("nvidia-smi", ["--query-gpu=name", "--format=csv,noheader"], { encoding: "utf8", timeout: 3000 }).split(/\r?\n/)[0].trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function runSpeedBenchmark(models: string[]): Promise<string> {
+  const pulled = await listPulledModels();
+  const vramBytes = (getGpuStats()?.vramTotalMB ?? 0) * 1024 * 1024;
+  const results: BenchmarkResult[] = [];
+  for (const m of models) {
+    console.log(`[benchmark] Running ${m}...`);
+    results.push(await benchmarkModel(m));
+  }
+  console.log("[benchmark] Results:", JSON.stringify(results));
+
+  const gpu = getGpuName();
+  const lines = [`Measured on ${gpu ?? "this PC"} — same prompt for each, up to ${BENCHMARK_MAX_TOKENS} tokens, one model at a time:`];
+  for (const r of results) {
+    if (r.error) {
+      lines.push(`- ${r.model}: failed (${r.error})`);
+      continue;
+    }
+    const size = pulled.find(p => p.name === r.model)?.sizeBytes ?? 0;
+    const notes = [
+      r.loadSec! < 0.5 ? "already loaded" : `${r.loadSec!.toFixed(1)}s to load`,
+      `${r.totalSec!.toFixed(1)}s total`
+    ];
+    if (vramBytes && size > vramBytes) notes.push("too big for the GPU's memory, so part of it runs on the CPU");
+    lines.push(`- ${r.model}: ${r.tokensPerSec!.toFixed(1)} tokens/sec (${notes.join(", ")})`);
+  }
+
+  const ok = results.filter(r => !r.error).sort((a, b) => b.tokensPerSec! - a.tokensPerSec!);
+  if (ok.length >= 2) {
+    const [fast, slow] = [ok[0], ok[ok.length - 1]];
+    lines.push(`${fast.model} was the fastest — ${(fast.tokensPerSec! / slow.tokensPerSec!).toFixed(1)}x ${slow.model}'s speed. Speed isn't everything, though: bigger models usually give better answers.`);
+  }
+  return lines.join("\n");
 }
 
 async function isServiceHealthy(url: string, timeoutMs = 2000): Promise<boolean> {
@@ -2948,6 +3131,25 @@ app.post('/api/chat', async (req, res) => {
     }
   }
 
+  // "Yes" to Noah's own offer to benchmark models (see BENCHMARK_OFFER_PATTERN).
+  if (pendingBenchmarkOffer) {
+    const offer = pendingBenchmarkOffer;
+    pendingBenchmarkOffer = null;
+    if (Date.now() - offer.createdAt <= PENDING_MEMORY_EXPIRY_MS && MEMORY_YES_PATTERN.test(message)) {
+      conversationHistory.push(`User${channelTag}: ${message}`);
+      try {
+        const reply = await runSpeedBenchmark(offer.models);
+        conversationHistory.push(`Assistant${channelTag}: ${reply}`);
+        saveHistory();
+        return res.json({ response: reply, hasProposedChanges: false });
+      } catch (err: any) {
+        return res.status(500).json({ error: err.message });
+      } finally {
+        requestInFlight = false;
+      }
+    }
+  }
+
   conversationHistory.push(`User${channelTag}: ${message}`);
   saveHistory();
 
@@ -3013,6 +3215,26 @@ app.post('/api/chat', async (req, res) => {
   // changes a setting directly (see parseSettingsRequest). Checked before
   // wantsModification, whose regex would otherwise take "change your voice"
   // as a personality edit. Not a settings request → carries on as normal.
+  // "Which is faster, gemma or qwen 9b?" / "benchmark gemma4:12b" — measures
+  // real speed (see runSpeedBenchmark). Needs at least one installed model
+  // named, so "how fast is a cheetah" carries on as normal chat. Checked
+  // before the settings parser, which would otherwise see "faster".
+  const benchmarkModels = BENCHMARK_REQUEST_PATTERN.test(message) && !hasAttachedImage
+    ? resolveModelMentions(message, await listPulledModels())
+    : [];
+  if (benchmarkModels.length > 0) {
+    try {
+      const reply = await runSpeedBenchmark(benchmarkModels);
+      conversationHistory.push(`Assistant${channelTag}: ${reply}`);
+      saveHistory();
+      return res.json({ response: reply, hasProposedChanges: false });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    } finally {
+      requestInFlight = false;
+    }
+  }
+
   const settingsRequest = (looksLikeMeshEditRequest || looksLikeFaceEnrollRequest || looksLikeCompareModelsRequest)
     ? null
     : await parseSettingsRequest(message);
@@ -3383,6 +3605,9 @@ app.post('/api/chat', async (req, res) => {
     (wantsModification ? "" : `Never say you have saved, noted, stored or will remember something — you can't save anything in this reply. If the user mentions a personal detail, just respond to it naturally.\n\n`) +
     // Settings requests that were recognised never reach this prompt (see
     // parseSettingsRequest), so any that do were missed — don't fake them.
+    // Without this the model quoted made-up tokens/sec figures and offered a
+    // test it then said it couldn't run.
+    `You can measure the real speed of the AI models installed on this PC. If the user asks how fast models are or which is faster, don't quote speed numbers from memory — offer to benchmark them, e.g. "Want me to benchmark gemma4:12b and qwen3.5:9b now?" (a yes runs it). The benchmark only measures speed. You cannot run reasoning, accuracy or quality tests — for answer quality, suggest the user say "compare gemma4:12b and qwen3.5:9b on: <a question>" to see both models answer it side by side.\n\n` +
     `Never say you have changed a setting (your voice, speaking speed, camera, microphone, speaker, spoken replies). If asked to change one, say you didn't catch which setting to change and suggest phrasing it like "turn the camera off" or "talk faster", or using the SETTINGS panel.\n\n` +
 
     modificationInstructions +
@@ -4437,8 +4662,17 @@ Now generate code for this request: "${message}"`;
       const suggestion = await suggestMemoryFact(message);
       if (suggestion) {
         pendingMemorySuggestion = suggestion;
+        pendingBenchmarkOffer = null;
         aiResponse = `${aiResponse.trim()}\n\nBy the way — want me to remember that ${suggestion.phrase}?`;
         console.log(`[memory] Offering to remember ${suggestion.key} = ${JSON.stringify(suggestion.value)}`);
+      } else if (BENCHMARK_OFFER_PATTERN.test(aiResponse) && !/\b(reasoning|quality|accura|logic|math|knowledge|coding)\w*/i.test(aiResponse.match(BENCHMARK_OFFER_PATTERN)![0])) {
+        // Noah offered to test model speed — remember which models, so a
+        // "yes" runs it for real instead of him backing out.
+        const models = resolveModelMentions(`${message}\n${aiResponse}`, await listPulledModels());
+        if (models.length > 0) {
+          pendingBenchmarkOffer = { models, createdAt: Date.now() };
+          console.log("[benchmark] Noah offered a benchmark of:", models.join(", "));
+        }
       }
     }
 
