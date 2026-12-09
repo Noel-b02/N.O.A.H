@@ -758,6 +758,86 @@
       if (audioSettings.spokenReplies === 'never') setVoiceOutput(false);
     }
 
+    // --- Window settings changed by asking Noah (see applyChatSettingsRequest
+    // in server.ts). The server passes the words the user used for a device
+    // ("headset", "seiren"); they're matched against this window's device names.
+    async function findDeviceByWords(kind, words) {
+      let devices = await navigator.mediaDevices.enumerateDevices();
+      if (devices.some(d => d.kind === kind && !d.label)) {
+        // Names are hidden until the page has mic permission.
+        try {
+          const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+          s.getTracks().forEach(t => t.stop());
+          devices = await navigator.mediaDevices.enumerateDevices();
+        } catch { /* no permission — match will fail below */ }
+      }
+      const list = devices.filter(d => d.kind === kind && d.deviceId !== 'default' && d.deviceId !== 'communications' && d.label);
+      const generic = new Set(['my', 'the', 'your', 'a', 'mic', 'microphone', 'speaker', 'output', 'input', 'device', 'one']);
+      let tokens = words.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length >= 2);
+      const specific = tokens.filter(t => !generic.has(t));
+      if (specific.length) tokens = specific;
+
+      // People say "headphones" for what Windows calls "Headset Earphone".
+      const synonymGroups = [['headphones', 'headphone', 'headset', 'earphones', 'earphone', 'earbuds', 'buds']];
+      const variants = t => synonymGroups.find(g => g.includes(t)) || [t];
+
+      const scored = list
+        .map(d => ({ d, score: tokens.filter(t => variants(t).some(v => d.label.toLowerCase().includes(v))).length }))
+        .filter(x => x.score > 0)
+        .sort((a, b) => b.score - a.score);
+      const names = list.map(d => d.label).join(', ') || 'none found';
+      if (!scored.length) return { error: `no device matching "${words}" (available: ${names})` };
+      if (scored.length > 1 && scored[0].score === scored[1].score) {
+        return { error: `"${words}" matches more than one device (${scored.filter(x => x.score === scored[0].score).map(x => x.d.label).join(', ')}) — pick one in Settings` };
+      }
+      return { device: scored[0].d };
+    }
+
+    async function applySettingsFromChat(cs) {
+      const problems = [];
+
+      if (cs.mic) {
+        if (cs.mic === 'default') {
+          audioSettings.micId = '';
+        } else {
+          const found = await findDeviceByWords('audioinput', cs.mic);
+          if (found.device) audioSettings.micId = found.device.deviceId;
+          else problems.push(`Mic not changed: ${found.error}.`);
+        }
+        if (micTestStream) { stopMicTest(); toggleMicTest(); }
+      }
+
+      if (cs.speaker) {
+        if (typeof HTMLMediaElement.prototype.setSinkId !== 'function') {
+          problems.push("Speaker not changed: this window can't choose an output device.");
+        } else if (cs.speaker === 'default') {
+          audioSettings.speakerId = '';
+        } else {
+          const found = await findDeviceByWords('audiooutput', cs.speaker);
+          if (found.device) audioSettings.speakerId = found.device.deviceId;
+          else problems.push(`Speaker not changed: ${found.error}.`);
+        }
+      }
+
+      if (typeof cs.interrupt === 'boolean') {
+        audioSettings.bargeInEnabled = cs.interrupt;
+        if (!cs.interrupt) stopBargeInListening();
+      }
+      if (cs.interruptSensitivity) {
+        const step = cs.interruptSensitivity === 'more' ? -8 : 8;
+        audioSettings.bargeInThreshold = Math.min(60, Math.max(10, audioSettings.bargeInThreshold + step));
+      }
+      if (cs.spokenReplies) {
+        audioSettings.spokenReplies = cs.spokenReplies;
+        if (cs.spokenReplies === 'always') setVoiceOutput(true);
+        if (cs.spokenReplies === 'never') setVoiceOutput(false);
+      }
+
+      saveAudioSettings();
+      if (!settingsPanel.classList.contains('hidden')) { renderWindowSettings(); refreshDeviceLists(); }
+      return problems;
+    }
+
     // --- Voice + camera settings (Noah-wide, stored on the server) ---
     async function settingsRequest(method, url, body) {
       const res = await fetch(url, {
@@ -1850,11 +1930,20 @@
           appendMessage('system', 'The attached document is no longer available server-side (likely a restart) — re-attach it to keep asking about it.');
         }
 
+        // Settings changed by asking ("use my headset mic") — applied before
+        // the reply is spoken so a new speaker/spoken-replies choice already
+        // covers this reply. Anything that couldn't be applied is reported.
+        const settingsProblems = data.clientSettings ? await applySettingsFromChat(data.clientSettings) : [];
+
         if (data.response) {
           const model = data.modelId ? { id: data.modelId, url: data.modelUrl, subject: data.modelSubject } : null;
           appendMessage('assistant', data.response, model, data.comparison || null);
+          settingsProblems.forEach(p => appendMessage('system', p));
           speakReply(data.response);
         }
+
+        // Keep an open Settings panel in step with changes made by chat.
+        if (!settingsPanel.classList.contains('hidden')) loadServerSettings();
 
         if (data.hasProposedChanges) {
           setCoreState('alert');
