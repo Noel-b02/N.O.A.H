@@ -96,6 +96,24 @@ or didn't set up.
 what you want for actually working on the project. `npm run build` then
 `npm start` runs the compiled version instead.
 
+### Windows tray launcher (optional)
+
+If you'd rather not keep a terminal open, build the tray launcher once:
+
+```powershell
+powershell -File launcher\build.ps1
+```
+
+This produces `Noah.exe` in the repo root (it uses the C# compiler that ships
+with Windows — nothing to install). Running it does what `npm run dev` does —
+starts Ollama and SearXNG if needed, starts the server, and opens the UI once
+it's ready — from a tray icon. Right-click the icon for Open / View log /
+Restart / Start with Windows / Quit. Quit shuts Noah down the same way
+Ctrl+C does (archives the session, stops the speech and vision services), and
+`Noah.exe --quit` asks a running copy to quit. Output goes to `logs/noah.log`.
+If Noah is already running (say, from a dev terminal), the launcher just
+opens the UI instead of starting a second copy.
+
 ## Troubleshooting
 
 - **"fetch failed" errors in chat** — almost always Ollama not running or
