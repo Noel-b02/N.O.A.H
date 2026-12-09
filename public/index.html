@@ -134,6 +134,7 @@
     <div class="flex items-center space-x-6">
       <button id="open-models-panel-btn" onclick="openModelsPanel()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">SYSTEM</button>
       <button id="open-agent-panel-btn" onclick="openAgentPanel()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">AGENT</button>
+      <button id="open-settings-panel-btn" onclick="openSettingsPanel()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">SETTINGS</button>
 
       <!-- Active Protocol Diagnostics -->
       <div class="text-right font-mono text-xs hidden sm:block">
@@ -460,6 +461,91 @@
         <div id="agent-results"></div>
       </div>
     </section>
+
+    <section id="settings-panel" class="w-[500px] xl:w-[650px] bg-slate-950/95 border-l border-cyan-500/20 flex flex-col hidden relative z-20">
+      <div class="absolute top-0 right-0 w-4 h-4 border-t-2 border-r-2 border-cyan-400/30"></div>
+
+      <div class="p-6 border-b border-cyan-500/20 bg-cyan-950/5 flex items-center justify-between">
+        <div>
+          <h2 class="text-xs font-black text-cyan-400 tracking-widest uppercase">Settings</h2>
+          <p class="text-[9px] text-slate-500 mt-1 uppercase tracking-widest font-mono">Audio · voice · camera</p>
+        </div>
+        <button onclick="closeSettingsPanel()" class="text-slate-500 hover:text-cyan-400 text-xs font-mono">✕</button>
+      </div>
+
+      <div class="flex-1 overflow-y-auto p-6 space-y-6">
+        <div class="space-y-2">
+          <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Microphone</h3>
+          <p class="text-xs text-slate-500 leading-relaxed">Which input Noah listens on — for the mic button, the agent panel, and interrupting Noah while it's talking. "System default" follows whatever Windows has set.</p>
+          <select id="settings-mic-select" onchange="onSettingsDeviceChange()" class="w-full bg-slate-950 border border-cyan-500/30 text-slate-300 font-mono text-xs rounded px-3 py-2"></select>
+          <div class="flex items-center gap-3">
+            <button id="settings-mic-test-btn" onclick="toggleMicTest()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300 shrink-0">Test mic</button>
+            <div class="relative flex-1 h-2 bg-slate-900 border border-cyan-500/20 rounded overflow-hidden">
+              <div id="settings-mic-level" class="h-full bg-cyan-400 transition-[width] duration-75" style="width: 0%"></div>
+              <!-- Where the interrupt threshold sits on the same scale -->
+              <div id="settings-barge-marker" class="absolute top-0 bottom-0 w-0.5 bg-rose-400" title="Interrupt threshold" style="left: 50%"></div>
+            </div>
+          </div>
+          <p id="settings-mic-hint" class="text-[10px] text-slate-600 font-mono"></p>
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Interrupting Noah</h3>
+          <p class="text-xs text-slate-500 leading-relaxed">While Noah is talking it listens for your voice and stops when you speak. The red line on the mic meter is how loud you need to be — run "Test mic" and talk normally: your voice should cross it, background noise shouldn't.</p>
+          <label class="flex items-center gap-2 text-xs text-slate-300 font-mono">
+            <input type="checkbox" id="settings-barge-enabled" onchange="onBargeInSettingsChange()" class="accent-cyan-400">
+            Let me interrupt by talking
+          </label>
+          <div class="flex items-center gap-3">
+            <span class="text-[10px] text-slate-500 font-mono uppercase w-16">Sensitive</span>
+            <input type="range" id="settings-barge-threshold" min="10" max="60" step="1" oninput="onBargeInSettingsChange()" class="flex-1 accent-cyan-400">
+            <span class="text-[10px] text-slate-500 font-mono uppercase w-16 text-right">Loud only</span>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Speaker</h3>
+          <p class="text-xs text-slate-500 leading-relaxed">Where Noah's spoken replies play.</p>
+          <select id="settings-speaker-select" onchange="onSettingsDeviceChange()" class="w-full bg-slate-950 border border-cyan-500/30 text-slate-300 font-mono text-xs rounded px-3 py-2"></select>
+          <button id="settings-speaker-test-btn" onclick="testSpeaker()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">Test speaker</button>
+          <p id="settings-speaker-hint" class="text-[10px] text-slate-600 font-mono"></p>
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Spoken replies</h3>
+          <p class="text-xs text-slate-500 leading-relaxed">When Noah reads its replies out loud. The VOICE ON/OFF button still overrides this for the current session.</p>
+          <select id="settings-spoken-replies" onchange="onSpokenRepliesChange()" class="w-full bg-slate-950 border border-cyan-500/30 text-slate-300 font-mono text-xs rounded px-3 py-2">
+            <option value="mic">After I use the mic (default)</option>
+            <option value="always">Always</option>
+            <option value="never">Never</option>
+          </select>
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Noah's voice</h3>
+          <p class="text-xs text-slate-500 leading-relaxed">Applies everywhere Noah speaks, including Telegram voice notes. A voice you haven't used before downloads once (about 0.5MB) the first time it speaks.</p>
+          <select id="settings-voice-select" onchange="onVoiceSettingsChange()" class="w-full bg-slate-950 border border-cyan-500/30 text-slate-300 font-mono text-xs rounded px-3 py-2"></select>
+          <div class="flex items-center gap-3">
+            <span class="text-[10px] text-slate-500 font-mono uppercase w-16">Speed</span>
+            <input type="range" id="settings-voice-speed" min="0.5" max="2" step="0.05" oninput="document.getElementById('settings-voice-speed-value').textContent = Number(this.value).toFixed(2) + 'x'" onchange="onVoiceSettingsChange()" class="flex-1 accent-cyan-400">
+            <span id="settings-voice-speed-value" class="text-[10px] text-slate-400 font-mono w-16 text-right">1.00x</span>
+          </div>
+          <button id="settings-voice-preview-btn" onclick="previewVoice()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">Preview voice</button>
+          <p id="settings-voice-hint" class="text-[10px] text-slate-600 font-mono"></p>
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Camera</h3>
+          <p class="text-xs text-slate-500 leading-relaxed">Face recognition ("who's there?", greeting you when you sit down). When off, the camera isn't used at all.</p>
+          <div class="flex items-center gap-3">
+            <button id="settings-camera-toggle" onclick="toggleCamera()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300 shrink-0">Turn on</button>
+            <span id="settings-camera-status" class="text-[10px] text-slate-500 font-mono uppercase tracking-widest"></span>
+          </div>
+          <select id="settings-camera-select" onchange="onCameraSelectChange()" class="w-full bg-slate-950 border border-cyan-500/30 text-slate-300 font-mono text-xs rounded px-3 py-2"></select>
+          <p id="settings-camera-hint" class="text-[10px] text-slate-600 font-mono"></p>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- Control Scripts & Visual Interactions -->
@@ -495,6 +581,7 @@
       diffPanel.classList.add('hidden');
       modelsPanel.classList.add('hidden');
       agentPanel.classList.add('hidden');
+      closeSettingsPanel();
       modelViewerPanel.classList.remove('hidden');
     }
 
@@ -534,6 +621,7 @@
       diffPanel.classList.add('hidden');
       modelViewerPanel.classList.add('hidden');
       agentPanel.classList.add('hidden');
+      closeSettingsPanel();
       modelsPanel.classList.remove('hidden');
 
       const hwEl = document.getElementById('hw-panel-content');
@@ -572,12 +660,426 @@
       diffPanel.classList.add('hidden');
       modelViewerPanel.classList.add('hidden');
       modelsPanel.classList.add('hidden');
+      closeSettingsPanel();
       agentPanel.classList.remove('hidden');
     }
 
     function closeAgentPanel() {
       agentPanel.classList.add('hidden');
     }
+
+    // --- Settings panel: audio devices ---
+    // Choices are kept in localStorage, so they belong to whichever window
+    // they were made in (Noah's own app window has its own profile, separate
+    // from a normal browser tab). An empty id means "System default" — i.e.
+    // whatever Windows currently has selected — which is also the fallback
+    // if a chosen device has since been unplugged.
+    const AUDIO_SETTINGS_KEY = 'noah.audioSettings';
+    let audioSettings = {
+      micId: '',
+      speakerId: '',
+      bargeInEnabled: true,
+      bargeInThreshold: 30,     // RMS on a 0-~90 scale; 30 = the original hard-coded value
+      spokenReplies: 'mic'      // 'mic' (turn on after mic use — original behavior), 'always', 'never'
+    };
+    try {
+      audioSettings = Object.assign(audioSettings, JSON.parse(localStorage.getItem(AUDIO_SETTINGS_KEY) || '{}'));
+    } catch { /* corrupt or unavailable — keep defaults */ }
+
+    function saveAudioSettings() {
+      try { localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(audioSettings)); } catch { }
+    }
+
+    // Every mic use goes through this, so the chosen input applies everywhere.
+    async function getMicStream(extraAudioConstraints = {}) {
+      if (audioSettings.micId) {
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            audio: { ...extraAudioConstraints, deviceId: { exact: audioSettings.micId } }
+          });
+        } catch (err) {
+          // The saved mic is gone (unplugged/renamed) — fall back rather than fail.
+          if (err.name !== 'OverconstrainedError' && err.name !== 'NotFoundError') throw err;
+          console.warn('Saved microphone unavailable, using the system default instead:', err);
+        }
+      }
+      return navigator.mediaDevices.getUserMedia({ audio: Object.keys(extraAudioConstraints).length ? extraAudioConstraints : true });
+    }
+
+    // Routes an <audio>/Audio element to the chosen output. Never fails the
+    // caller — if the device is gone or setSinkId is unsupported, it just
+    // plays on the default output.
+    async function applySpeaker(audioEl) {
+      if (!audioSettings.speakerId || typeof audioEl.setSinkId !== 'function') return;
+      try {
+        await audioEl.setSinkId(audioSettings.speakerId);
+      } catch (err) {
+        console.warn('Saved speaker unavailable, using the system default instead:', err);
+      }
+    }
+
+    const settingsPanel = document.getElementById('settings-panel');
+
+    function openSettingsPanel() {
+      diffPanel.classList.add('hidden');
+      modelViewerPanel.classList.add('hidden');
+      modelsPanel.classList.add('hidden');
+      agentPanel.classList.add('hidden');
+      settingsPanel.classList.remove('hidden');
+      refreshDeviceLists();
+      renderWindowSettings();
+      loadServerSettings();
+    }
+
+    // --- Interrupt + spoken-reply settings (this window) ---
+    function renderWindowSettings() {
+      document.getElementById('settings-barge-enabled').checked = audioSettings.bargeInEnabled;
+      const slider = document.getElementById('settings-barge-threshold');
+      slider.value = audioSettings.bargeInThreshold;
+      slider.disabled = !audioSettings.bargeInEnabled;
+      // Same 0-60 → 0-100% scale as the mic test meter.
+      document.getElementById('settings-barge-marker').style.left = Math.min(100, (audioSettings.bargeInThreshold / 60) * 100) + '%';
+      document.getElementById('settings-spoken-replies').value = audioSettings.spokenReplies;
+    }
+
+    function onBargeInSettingsChange() {
+      audioSettings.bargeInEnabled = document.getElementById('settings-barge-enabled').checked;
+      audioSettings.bargeInThreshold = Number(document.getElementById('settings-barge-threshold').value);
+      saveAudioSettings();
+      // Turning it off mid-reply releases the mic straight away.
+      if (!audioSettings.bargeInEnabled) stopBargeInListening();
+      renderWindowSettings();
+    }
+
+    function onSpokenRepliesChange() {
+      audioSettings.spokenReplies = document.getElementById('settings-spoken-replies').value;
+      saveAudioSettings();
+      if (audioSettings.spokenReplies === 'always') setVoiceOutput(true);
+      if (audioSettings.spokenReplies === 'never') setVoiceOutput(false);
+    }
+
+    // --- Voice + camera settings (Noah-wide, stored on the server) ---
+    async function settingsRequest(method, url, body) {
+      const res = await fetch(url, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `request failed (${res.status})`);
+      return data;
+    }
+
+    async function loadServerSettings() {
+      try {
+        renderServerSettings(await settingsRequest('GET', '/api/settings'));
+      } catch (err) {
+        document.getElementById('settings-voice-hint').textContent = `Couldn't load settings: ${err.message}`;
+      }
+    }
+
+    // "bm_george" → "George — British male"; a blend like "am_michael,am_adam"
+    // (Kokoro mixes comma-separated voices) → "Michael + Adam — American male".
+    function voiceLabel(id) {
+      const parts = id.split(',');
+      const accent = { b: 'British', a: 'American' }[id[0]] || '';
+      const genders = [...new Set(parts.map(p => ({ f: 'female', m: 'male' }[p[1]] || '')))];
+      const names = parts.map(p => p.slice(3).replace(/^./, c => c.toUpperCase())).join(' + ');
+      return `${names} — ${accent} ${genders.length === 1 ? genders[0] : 'blend'}`.trim();
+    }
+
+    let voiceCatalog = null;
+    let cameraPollTimer = null;
+    let cameraPollTries = 0;
+
+    function renderServerSettings(s) {
+      // Voice
+      const voiceSelect = document.getElementById('settings-voice-select');
+      const speed = document.getElementById('settings-voice-speed');
+      const voiceHint = document.getElementById('settings-voice-hint');
+      const catalog = s.voice.catalog;
+      voiceCatalog = catalog;
+      voiceSelect.innerHTML = '';
+      if (!catalog) {
+        voiceSelect.innerHTML = '<option>Speech service not running</option>';
+        voiceSelect.disabled = speed.disabled = true;
+        document.getElementById('settings-voice-preview-btn').disabled = true;
+        voiceHint.textContent = 'Start the speech service to change the voice.';
+      } else {
+        voiceSelect.disabled = speed.disabled = false;
+        document.getElementById('settings-voice-preview-btn').disabled = false;
+        const current = s.voice.selected || catalog.default_voice;
+        // The .env default may be a blend that isn't in the catalog — always
+        // list it first so there's a way back to it.
+        const ids = [...new Set([catalog.default_voice, current, ...catalog.voices])];
+        ids.forEach(id => {
+          const opt = document.createElement('option');
+          opt.value = id;
+          opt.textContent = voiceLabel(id) + (id === catalog.default_voice ? ' (default)' : '');
+          voiceSelect.appendChild(opt);
+        });
+        voiceSelect.value = current;
+        const sp = s.voice.speed ?? catalog.default_speed;
+        speed.value = sp;
+        document.getElementById('settings-voice-speed-value').textContent = Number(sp).toFixed(2) + 'x';
+        voiceHint.textContent = '';
+      }
+
+      // Camera
+      const v = s.vision;
+      const toggle = document.getElementById('settings-camera-toggle');
+      const status = document.getElementById('settings-camera-status');
+      const camSelect = document.getElementById('settings-camera-select');
+      const camHint = document.getElementById('settings-camera-hint');
+      toggle.textContent = v.enabled ? 'Turn off' : 'Turn on';
+      toggle.disabled = false;
+
+      // The vision service takes a few seconds (longer on a cold start) to
+      // load its face model — keep checking for up to a minute rather than
+      // declaring it broken straight away.
+      clearTimeout(cameraPollTimer);
+      const starting = v.enabled && !v.running && cameraPollTries < 20;
+      if (v.running || !v.enabled) cameraPollTries = 0;
+      if (starting && !settingsPanel.classList.contains('hidden')) {
+        cameraPollTries++;
+        cameraPollTimer = setTimeout(loadServerSettings, 3000);
+      }
+      status.textContent = v.running ? '● camera active' : (v.enabled ? (starting ? 'starting...' : 'not responding') : 'off');
+      status.className = 'text-[10px] font-mono uppercase tracking-widest ' + (v.running ? 'text-emerald-400' : 'text-slate-500');
+
+      camSelect.innerHTML = '';
+      const names = v.cameras.length ? v.cameras : ['Camera'];
+      const count = Math.max(names.length, v.cameraIndex + 1);
+      for (let i = 0; i < count; i++) {
+        const opt = document.createElement('option');
+        opt.value = String(i);
+        opt.textContent = names[i] ? `${names[i]}` : `Camera ${i + 1}`;
+        camSelect.appendChild(opt);
+      }
+      camSelect.value = String(v.cameraIndex);
+      camSelect.disabled = count < 2;
+
+      camHint.textContent = v.enabled && !v.running && !starting
+        ? 'Turned on, but the vision service isn\'t responding — check it\'s set up (VISION_SETUP.md).'
+        : '';
+    }
+
+    async function updateServerSettings(patch, hintId) {
+      try {
+        renderServerSettings(await settingsRequest('POST', '/api/settings', patch));
+      } catch (err) {
+        document.getElementById(hintId).textContent = err.message;
+      }
+    }
+
+    function onVoiceSettingsChange() {
+      const voice = document.getElementById('settings-voice-select').value;
+      const speed = Number(document.getElementById('settings-voice-speed').value);
+      // Picking the .env default (which may be a blend) or its speed stores
+      // "use the default" rather than a copy of it.
+      updateServerSettings({
+        voice: voiceCatalog && voice === voiceCatalog.default_voice ? null : voice,
+        speed: voiceCatalog && speed === voiceCatalog.default_speed ? null : speed
+      }, 'settings-voice-hint');
+    }
+
+    async function previewVoice() {
+      const btn = document.getElementById('settings-voice-preview-btn');
+      const hint = document.getElementById('settings-voice-hint');
+      btn.disabled = true;
+      hint.textContent = 'Generating preview (a new voice downloads the first time)...';
+      try {
+        const res = await fetch('/api/speak', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: "Hello. This is how I'll sound from now on.",
+            voice: document.getElementById('settings-voice-select').value,
+            speed: Number(document.getElementById('settings-voice-speed').value)
+          })
+        });
+        if (!res.ok) throw new Error(`speech service returned ${res.status}`);
+        const url = URL.createObjectURL(await res.blob());
+        const audio = new Audio(url);
+        await applySpeaker(audio);
+        audio.addEventListener('ended', () => URL.revokeObjectURL(url));
+        await audio.play();
+        hint.textContent = '';
+      } catch (err) {
+        hint.textContent = `Preview failed: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function toggleCamera() {
+      const toggle = document.getElementById('settings-camera-toggle');
+      const turnOn = toggle.textContent === 'Turn on';
+      toggle.disabled = true;
+      document.getElementById('settings-camera-status').textContent = turnOn ? 'starting...' : 'stopping...';
+      updateServerSettings({ visionEnabled: turnOn }, 'settings-camera-hint');
+    }
+
+    function onCameraSelectChange() {
+      document.getElementById('settings-camera-status').textContent = 'switching...';
+      updateServerSettings({ cameraIndex: Number(document.getElementById('settings-camera-select').value) }, 'settings-camera-hint');
+    }
+
+    function closeSettingsPanel() {
+      stopMicTest();
+      settingsPanel.classList.add('hidden');
+    }
+
+    async function refreshDeviceLists() {
+      const micSelect = document.getElementById('settings-mic-select');
+      const speakerSelect = document.getElementById('settings-speaker-select');
+      const micHint = document.getElementById('settings-mic-hint');
+      const speakerHint = document.getElementById('settings-speaker-hint');
+
+      let devices = await navigator.mediaDevices.enumerateDevices();
+
+      // Device names are hidden until the page has mic permission — ask once
+      // (briefly opening and closing the mic) so the list is readable.
+      if (devices.some(d => d.kind === 'audioinput' && !d.label)) {
+        try {
+          const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+          s.getTracks().forEach(t => t.stop());
+          devices = await navigator.mediaDevices.enumerateDevices();
+        } catch {
+          micHint.textContent = 'Allow microphone access to see device names.';
+        }
+      }
+
+      fillDeviceSelect(micSelect, devices.filter(d => d.kind === 'audioinput'), audioSettings.micId);
+
+      const outputs = devices.filter(d => d.kind === 'audiooutput');
+      if (outputs.length === 0 || typeof HTMLMediaElement.prototype.setSinkId !== 'function') {
+        speakerSelect.innerHTML = '<option value="">System default</option>';
+        speakerSelect.disabled = true;
+        speakerHint.textContent = "This window can't choose an output device — replies play on the system default.";
+      } else {
+        speakerSelect.disabled = false;
+        fillDeviceSelect(speakerSelect, outputs, audioSettings.speakerId);
+      }
+
+      const micMissing = audioSettings.micId && !devices.some(d => d.kind === 'audioinput' && d.deviceId === audioSettings.micId);
+      const spkMissing = audioSettings.speakerId && !outputs.some(d => d.deviceId === audioSettings.speakerId);
+      if (micMissing) micHint.textContent = 'Your chosen mic isn\'t connected — using the system default until it is.';
+      else if (!micHint.textContent.startsWith('Allow')) micHint.textContent = '';
+      if (spkMissing) speakerHint.textContent = 'Your chosen speaker isn\'t connected — using the system default until it is.';
+    }
+
+    // Chromium lists two pseudo-devices ("default" and "communications")
+    // alongside the real ones; show "default" as the System default option
+    // (with the device it currently points at) and drop "communications".
+    function fillDeviceSelect(select, list, selectedId) {
+      const def = list.find(d => d.deviceId === 'default');
+      const defName = def && def.label ? def.label.replace(/^Default - /, '') : '';
+      const real = list.filter(d => d.deviceId !== 'default' && d.deviceId !== 'communications');
+
+      select.innerHTML = '';
+      const defOpt = document.createElement('option');
+      defOpt.value = '';
+      defOpt.textContent = defName ? `System default (${defName})` : 'System default';
+      select.appendChild(defOpt);
+
+      real.forEach((d, i) => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `Device ${i + 1}`;
+        select.appendChild(opt);
+      });
+
+      // A saved device that's currently missing still shows as selected-by-default.
+      select.value = real.some(d => d.deviceId === selectedId) ? selectedId : '';
+    }
+
+    function onSettingsDeviceChange() {
+      const micSelect = document.getElementById('settings-mic-select');
+      const speakerSelect = document.getElementById('settings-speaker-select');
+      const micChanged = audioSettings.micId !== micSelect.value;
+      audioSettings.micId = micSelect.value;
+      if (!speakerSelect.disabled) audioSettings.speakerId = speakerSelect.value;
+      saveAudioSettings();
+      // Restart a running mic test on the newly chosen input.
+      if (micChanged && micTestStream) { stopMicTest(); toggleMicTest(); }
+      refreshDeviceLists();
+    }
+
+    // Live level meter for the chosen mic, so it's obvious at a glance
+    // whether Noah is hearing the device you think it is.
+    let micTestStream = null;
+    let micTestCleanup = null;
+
+    async function toggleMicTest() {
+      if (micTestStream) { stopMicTest(); return; }
+      const btn = document.getElementById('settings-mic-test-btn');
+      const level = document.getElementById('settings-mic-level');
+      try {
+        micTestStream = await getMicStream();
+      } catch (err) {
+        document.getElementById('settings-mic-hint').textContent = `Couldn't open the microphone (${err.name}).`;
+        return;
+      }
+      btn.textContent = 'Stop test';
+      const track = micTestStream.getAudioTracks()[0];
+      document.getElementById('settings-mic-hint').textContent = track ? `Listening on: ${track.label}` : '';
+
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      ctx.createMediaStreamSource(micTestStream).connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      let rafId = null;
+      (function poll() {
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) { const d = data[i] - 128; sum += d * d; }
+        const rms = Math.sqrt(sum / data.length);
+        level.style.width = Math.min(100, (rms / 60) * 100) + '%';   // same scale as the HUD visualizer
+        rafId = requestAnimationFrame(poll);
+      })();
+      micTestCleanup = () => { cancelAnimationFrame(rafId); ctx.close(); };
+    }
+
+    function stopMicTest() {
+      if (micTestCleanup) { micTestCleanup(); micTestCleanup = null; }
+      if (micTestStream) { micTestStream.getTracks().forEach(t => t.stop()); micTestStream = null; }
+      const btn = document.getElementById('settings-mic-test-btn');
+      const level = document.getElementById('settings-mic-level');
+      if (btn) btn.textContent = 'Test mic';
+      if (level) level.style.width = '0%';
+    }
+
+    async function testSpeaker() {
+      const btn = document.getElementById('settings-speaker-test-btn');
+      const hint = document.getElementById('settings-speaker-hint');
+      btn.disabled = true;
+      hint.textContent = 'Generating test audio...';
+      try {
+        const res = await fetch('/api/speak', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: "This is how I'll sound on this output." })
+        });
+        if (!res.ok) throw new Error(`speech service returned ${res.status}`);
+        const url = URL.createObjectURL(await res.blob());
+        const audio = new Audio(url);
+        await applySpeaker(audio);
+        audio.addEventListener('ended', () => URL.revokeObjectURL(url));
+        await audio.play();
+        hint.textContent = '';
+      } catch (err) {
+        hint.textContent = `Speaker test failed: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    // Keep the lists current if a headset/mic is plugged in or out while open.
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      if (!settingsPanel.classList.contains('hidden')) refreshDeviceLists();
+    });
 
     // Independent recorder for the agent panel's goal field — deliberately
     // not sharing state with the main mic button (isRecording/mediaRecorder/
@@ -604,7 +1106,7 @@
       agentStopRequested = false;
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await getMicStream();
 
         if (agentStopRequested) {
           stream.getTracks().forEach(track => track.stop());
@@ -1434,7 +1936,8 @@
     }
 
     // --- Voice output (TTS) ---
-    let voiceOutputEnabled = false;
+    // Starting state comes from Settings → Spoken replies.
+    let voiceOutputEnabled = audioSettings.spokenReplies === 'always';
     let currentAudio = null;
     // Bumped whenever playback should stop (voice toggled off, or a new reply
     // starts speaking) so any in-flight sentence-playback loop below abandons
@@ -1446,7 +1949,9 @@
     // from the recording stream used when the mic button is pressed.
     let bargeInStream = null;
     let bargeInCleanup = null;
-    const BARGE_IN_VOLUME_THRESHOLD = 30; // tuned for typical speech vs background noise on a 0-~90 RMS scale
+    // Interrupt threshold (RMS on a 0-~90 scale) and on/off now come from
+    // Settings (audioSettings.bargeInThreshold / bargeInEnabled); 30, the
+    // original tuned value, is the default.
     // A single loud frame (a click, mic self-noise, a brief bump) shouldn't
     // cut Noah off — real speech stays above the threshold continuously, so
     // requiring it to hold for a short stretch filters out one-off spikes
@@ -1454,11 +1959,9 @@
     const MIN_SUSTAINED_LOUD_MS = 150;
 
     async function startBargeInListening() {
-      if (bargeInStream) return;
+      if (bargeInStream || !audioSettings.bargeInEnabled) return;
       try {
-        bargeInStream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true }
-        });
+        bargeInStream = await getMicStream({ echoCancellation: true, noiseSuppression: true });
       } catch (err) {
         console.error('Barge-in mic access failed (continuing without interrupt support):', err);
         return;
@@ -1467,7 +1970,7 @@
       showMicVisualizer('bg-cyan-400');
       let loudSince = null;
       bargeInCleanup = attachVisualizer(bargeInStream, (rms) => {
-        if (rms > BARGE_IN_VOLUME_THRESHOLD) {
+        if (rms > audioSettings.bargeInThreshold) {
           if (loudSince === null) loudSince = performance.now();
           if (performance.now() - loudSince >= MIN_SUSTAINED_LOUD_MS && currentAudio && !currentAudio.paused) {
             interruptSpeech();
@@ -1593,9 +2096,18 @@
     function playAudioUrl(url) {
       return new Promise((resolve) => {
         if (currentAudio) currentAudio.pause();
-        currentAudio = new Audio(url);
-        currentAudio.addEventListener('ended', () => { URL.revokeObjectURL(url); resolve(); });
-        currentAudio.play().catch(err => { console.error('Audio playback blocked:', err); resolve(); });
+        const audio = new Audio(url);
+        currentAudio = audio;
+        audio.addEventListener('ended', () => { URL.revokeObjectURL(url); resolve(); });
+        // Route to the speaker chosen in Settings before starting playback.
+        // If Noah was interrupted while the output was being set (interruptSpeech
+        // clears currentAudio), don't start this sentence after the fact.
+        applySpeaker(audio)
+          .then(() => {
+            if (currentAudio !== audio) { URL.revokeObjectURL(url); resolve(); return; }
+            return audio.play();
+          })
+          .catch(err => { console.error('Audio playback blocked:', err); resolve(); });
       });
     }
     
@@ -1659,7 +2171,7 @@
       interruptSpeech();
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await getMicStream();
 
         // The button may have already been clicked again while we were
         // waiting on permission/stream setup — honor that instead of
@@ -1753,7 +2265,9 @@
           return;
         }
 
-        if (!voiceOutputEnabled) setVoiceOutput(true);
+        // "After I use the mic" mode (the default) — speaking to Noah turns
+        // spoken replies on. "Always"/"Never" leave the toggle alone.
+        if (!voiceOutputEnabled && audioSettings.spokenReplies === 'mic') setVoiceOutput(true);
 
         const imageToSend = attachedImage;
         clearAttachedImage();
@@ -1875,6 +2389,7 @@
       modelViewerPanel.classList.add('hidden');
       modelsPanel.classList.add('hidden');
       agentPanel.classList.add('hidden');
+      closeSettingsPanel();
       diffPanel.classList.remove('hidden');
 
       if (commit && commit.title) {

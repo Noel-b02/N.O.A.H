@@ -24,3 +24,6 @@ public/generated-images/
 Noah.exe
 launcher/noah.ico
 logs/
+
+# Noah-wide settings saved from the Settings panel (voice, camera)
+settings.json

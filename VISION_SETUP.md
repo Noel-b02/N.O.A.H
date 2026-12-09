@@ -43,6 +43,8 @@ Requires Python (tested on 3.14; CPU-only, no GPU/CUDA needed).
 
 Once installed, `server.ts` auto-starts this service itself (see `startVisionService()`) if `VISION_SERVICE_AUTOSTART=true` — there's no separate "run the vision service" step.
 
+You can also turn the camera on and off, and pick which camera to use, from the **SETTINGS** panel in the HUD. That takes effect immediately, with no restart, and is saved to `settings.json` in the project root (gitignored). Once you've used the switch, it overrides `VISION_SERVICE_AUTOSTART`. Delete `settings.json` to go back to the `.env` value.
+
 ## Enrolling a face
 
 Attach a clear, front-facing photo in chat and say something like:

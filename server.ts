@@ -1,6 +1,6 @@
 import express from 'express';
 import * as fs from 'fs';
-import { execFileSync, spawn, ChildProcess } from 'child_process';
+import { execFileSync, execFile, spawn, ChildProcess } from 'child_process';
 import path from 'path';
 import dotenv from 'dotenv';
 import { randomUUID } from 'crypto';
@@ -628,6 +628,60 @@ const VISION_SERVICE_DIR = process.env.VISION_SERVICE_DIR ?? path.join(process.c
 const VISION_SERVICE_PORT = process.env.VISION_SERVICE_PORT ?? "5002";
 const VISION_SERVICE_AUTOSTART = (process.env.VISION_SERVICE_AUTOSTART ?? "false").toLowerCase() === "true";
 
+// --- Noah-wide settings (Settings panel) ---
+// Things about Noah itself rather than one browser window — voice, speed,
+// camera — so every window and the Telegram bridge share them. Any key left
+// unset falls back to the .env default, so an empty/missing file behaves
+// exactly like before this existed. Per-window things (which mic/speaker,
+// barge-in) live in the browser's localStorage instead.
+const SETTINGS_FILE = "settings.json";
+
+interface NoahSettings {
+  voice?: string;          // Kokoro voice id, e.g. "bm_george"
+  speed?: number;          // Kokoro speed multiplier
+  visionEnabled?: boolean; // overrides VISION_SERVICE_AUTOSTART
+  cameraIndex?: number;    // overrides VISION_CAMERA_INDEX
+}
+
+function loadNoahSettings(): NoahSettings {
+  try {
+    return JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+let noahSettings: NoahSettings = loadNoahSettings();
+
+function saveNoahSettings(): void {
+  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(noahSettings, null, 2));
+}
+
+function isVisionEnabled(): boolean {
+  return noahSettings.visionEnabled ?? VISION_SERVICE_AUTOSTART;
+}
+
+function currentCameraIndex(): number {
+  return noahSettings.cameraIndex ?? parseInt(process.env.VISION_CAMERA_INDEX ?? "0", 10);
+}
+
+// Python venv launchers on Windows run the real interpreter as a *child*
+// process, so ChildProcess.kill() only ends the launcher and leaves the
+// actual service running (still holding the camera and its port). Kill the
+// whole tree instead.
+function killProcessTree(child: ChildProcess): void {
+  if (!child.pid) return;
+  if (process.platform === "win32") {
+    try {
+      execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+    } catch {
+      // Already gone.
+    }
+  } else {
+    child.kill();
+  }
+}
+
 let visionServiceProcess: ChildProcess | null = null;
 
 async function isVisionServiceRunning(): Promise<boolean> {
@@ -640,8 +694,8 @@ async function isVisionServiceRunning(): Promise<boolean> {
 }
 
 async function startVisionService(): Promise<void> {
-  if (!VISION_SERVICE_AUTOSTART) {
-    console.log("[vision] Auto-start disabled (default — set VISION_SERVICE_AUTOSTART=true to enable).");
+  if (!isVisionEnabled()) {
+    console.log("[vision] Camera is off (turn it on in Settings, or set VISION_SERVICE_AUTOSTART=true).");
     return;
   }
 
@@ -668,7 +722,13 @@ async function startVisionService(): Promise<void> {
   visionServiceProcess = spawn(
     pythonPath,
     ["-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", VISION_SERVICE_PORT],
-    { cwd: VISION_SERVICE_DIR, stdio: "inherit", detached: true }
+    {
+      cwd: VISION_SERVICE_DIR,
+      stdio: "inherit",
+      detached: true,
+      // Camera chosen in Settings (falls back to VISION_CAMERA_INDEX / 0).
+      env: { ...process.env, VISION_CAMERA_INDEX: String(currentCameraIndex()) }
+    }
   );
 
   visionServiceProcess.on("error", (err) => {
@@ -685,8 +745,84 @@ async function startVisionService(): Promise<void> {
 function stopVisionService(): void {
   if (visionServiceProcess && !visionServiceProcess.killed) {
     console.log("[vision] Stopping vision service...");
-    visionServiceProcess.kill();
+    killProcessTree(visionServiceProcess);
   }
+}
+
+// Finds whatever is listening on a local port (Windows only). Used so the
+// Settings camera switch can stop a vision service this process didn't
+// spawn — e.g. one left running across a `tsx watch` reload, which loses the
+// ChildProcess handle but not the service.
+function pidListeningOn(port: string): number | null {
+  if (process.platform !== "win32") return null;
+  try {
+    const out = execFileSync("netstat", ["-ano", "-p", "TCP"], { encoding: "utf8", windowsHide: true });
+    for (const line of out.split(/\r?\n/)) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length >= 5 && cols[3] === "LISTENING" && cols[1].endsWith(`:${port}`)) {
+        const pid = parseInt(cols[4], 10);
+        if (pid > 0) return pid;
+      }
+    }
+  } catch {
+    // netstat unavailable — fall through.
+  }
+  return null;
+}
+
+// Settings "turn off": stops the vision service however it was started.
+async function stopVisionServiceFully(): Promise<void> {
+  stopVisionService();
+  if (await waitForCondition(async () => !(await isVisionServiceRunning()), 4000)) return;
+  const pid = pidListeningOn(VISION_SERVICE_PORT);
+  if (pid) {
+    console.log(`[vision] Stopping vision service not started by this process (pid ${pid})...`);
+    try {
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+    } catch {
+      // Already gone.
+    }
+  }
+  await waitForCondition(async () => !(await isVisionServiceRunning()), 6000);
+}
+
+async function waitForCondition(check: () => Promise<boolean>, timeoutMs: number): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await check()) return true;
+    await new Promise(r => setTimeout(r, 300));
+  }
+  return false;
+}
+
+// Used when the camera choice changes: stop, wait until the old process has
+// actually let go of the camera/port, then start on the new camera.
+async function restartVisionService(): Promise<void> {
+  await stopVisionServiceFully();
+  await startVisionService();
+}
+
+// Camera names for the Settings dropdown. OpenCV (the vision service) opens
+// cameras by DirectShow index; Windows' device list is assumed to be in the
+// same order, which holds for the usual single-webcam setup. Cached briefly
+// since it shells out to PowerShell.
+let cameraListCache: { at: number; names: string[] } | null = null;
+
+function listCameras(): Promise<string[]> {
+  if (process.platform !== "win32") return Promise.resolve([]);
+  if (cameraListCache && Date.now() - cameraListCache.at < 30000) return Promise.resolve(cameraListCache.names);
+  return new Promise(resolve => {
+    execFile(
+      "powershell",
+      ["-NoProfile", "-Command", "Get-PnpDevice -Class Camera,Image -PresentOnly -ErrorAction SilentlyContinue | Where-Object Status -eq 'OK' | ForEach-Object FriendlyName"],
+      { timeout: 8000, windowsHide: true },
+      (err, stdout) => {
+        const names = err ? [] : String(stdout).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        cameraListCache = { at: Date.now(), names };
+        resolve(names);
+      }
+    );
+  });
 }
 
 // Best-effort — if a model isn't currently loaded this just errors quietly,
@@ -2213,16 +2349,26 @@ app.post('/api/transcribe', express.raw({ type: '*/*', limit: '25mb' }), async (
 // API: Text-to-speech — forwards text to the local Piper service and streams
 // back the resulting WAV audio.
 app.post('/api/speak', async (req, res) => {
-  const { text, format } = req.body as { text?: string; format?: "wav" | "ogg" };
+  const { text, format, voice, speed } = req.body as { text?: string; format?: "wav" | "ogg"; voice?: string; speed?: number };
   if (!text || !text.trim()) {
     return res.status(400).json({ error: "text is required." });
   }
+
+  // Voice/speed from Settings apply everywhere (web UI and Telegram); an
+  // explicit voice/speed in the request (the Settings preview button) wins.
+  const effectiveVoice = voice ?? noahSettings.voice;
+  const effectiveSpeed = speed ?? noahSettings.speed;
 
   try {
     const response = await fetch(`${SPEECH_SERVICE_URL}/speak`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, ...(format ? { format } : {}) })
+      body: JSON.stringify({
+        text,
+        ...(format ? { format } : {}),
+        ...(effectiveVoice ? { voice: effectiveVoice } : {}),
+        ...(typeof effectiveSpeed === "number" ? { speed: effectiveSpeed } : {})
+      })
     });
 
     if (!response.ok) {
@@ -2245,6 +2391,113 @@ app.post('/api/speak', async (req, res) => {
     }
 
     res.status(500).json({ error: `Speech synthesis failed: ${err.message}` });
+  }
+});
+
+// API: Noah-wide settings for the Settings panel (voice, speed, camera).
+async function fetchVoiceCatalog(): Promise<{ voices: string[]; default_voice: string; default_speed: number; min_speed: number; max_speed: number } | null> {
+  try {
+    const r = await fetch(`${SPEECH_SERVICE_URL}/voices`, { signal: AbortSignal.timeout(2000) });
+    return r.ok ? await r.json() as any : null;
+  } catch {
+    return null;
+  }
+}
+
+async function buildSettingsResponse() {
+  const [voiceCatalog, visionRunning, cameras] = await Promise.all([
+    fetchVoiceCatalog(),
+    isVisionServiceRunning(),
+    listCameras()
+  ]);
+  return {
+    voice: {
+      selected: noahSettings.voice ?? null,     // null = speech service default
+      speed: noahSettings.speed ?? null,
+      catalog: voiceCatalog                     // null when the speech service is down
+    },
+    vision: {
+      enabled: isVisionEnabled(),
+      running: visionRunning,
+      cameraIndex: currentCameraIndex(),
+      cameras
+    }
+  };
+}
+
+app.get('/api/settings', async (_req, res) => {
+  res.json(await buildSettingsResponse());
+});
+
+let settingsUpdateInFlight = false;
+
+app.post('/api/settings', async (req, res) => {
+  const body = req.body as { voice?: string | null; speed?: number | null; visionEnabled?: boolean; cameraIndex?: number };
+
+  if (settingsUpdateInFlight) {
+    return res.status(429).json({ error: "Still applying the previous change — try again in a moment." });
+  }
+  settingsUpdateInFlight = true;
+
+  try {
+    // Validate everything into a copy first, so a bad field leaves nothing
+    // half-applied. null resets a setting back to the .env default.
+    const next: NoahSettings = { ...noahSettings };
+    if (body.voice !== undefined) {
+      if (body.voice === null || body.voice === "") {
+        delete next.voice;
+      } else {
+        const catalog = await fetchVoiceCatalog();
+        if (!catalog) return res.status(503).json({ error: "The speech service isn't running, so the voice can't be changed right now." });
+        if (!catalog.voices.includes(body.voice)) return res.status(400).json({ error: `Unknown voice '${body.voice}'.` });
+        next.voice = body.voice;
+      }
+    }
+
+    if (body.speed !== undefined) {
+      if (body.speed === null) {
+        delete next.speed;
+      } else if (typeof body.speed !== "number" || !isFinite(body.speed) || body.speed < 0.5 || body.speed > 2) {
+        return res.status(400).json({ error: "speed must be between 0.5 and 2." });
+      } else {
+        next.speed = Math.round(body.speed * 100) / 100;
+      }
+    }
+
+    const wasEnabled = isVisionEnabled();
+    const oldCamera = currentCameraIndex();
+
+    if (body.visionEnabled !== undefined) {
+      if (typeof body.visionEnabled !== "boolean") return res.status(400).json({ error: "visionEnabled must be true or false." });
+      next.visionEnabled = body.visionEnabled;
+    }
+
+    if (body.cameraIndex !== undefined) {
+      if (!Number.isInteger(body.cameraIndex) || body.cameraIndex < 0 || body.cameraIndex > 9) {
+        return res.status(400).json({ error: "cameraIndex must be a whole number from 0 to 9." });
+      }
+      next.cameraIndex = body.cameraIndex;
+    }
+
+    // All valid — commit.
+    noahSettings = next;
+    saveNoahSettings();
+
+    // Apply camera changes live.
+    const nowEnabled = isVisionEnabled();
+    if (wasEnabled && !nowEnabled) {
+      await stopVisionServiceFully();
+    } else if (!wasEnabled && nowEnabled) {
+      await startVisionService();
+    } else if (nowEnabled && currentCameraIndex() !== oldCamera) {
+      await restartVisionService();
+    }
+
+    res.json(await buildSettingsResponse());
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  } finally {
+    settingsUpdateInFlight = false;
   }
 });
 
@@ -2286,7 +2539,7 @@ app.post('/api/vision/enroll', async (req, res) => {
   } catch (err: any) {
     console.error("Face enrollment failed:", err.message);
     res.status(500).json({
-      error: `Could not reach the vision service: ${err.message}. Is it running (VISION_SERVICE_AUTOSTART)?`
+      error: `Could not reach the vision service: ${err.message}. Is the camera turned on in Settings?`
     });
   }
 });
@@ -2875,7 +3128,7 @@ app.post('/api/chat', async (req, res) => {
           ? `Got it — I'll remember ${enrollName}'s face.`
           : `Couldn't enroll that face: ${enrollData.detail || "unknown error"}`;
       } catch (err: any) {
-        enrollReplyText = `Couldn't reach the vision service to enroll that face: ${err.message}. Is it running (VISION_SERVICE_AUTOSTART)?`;
+        enrollReplyText = `Couldn't reach the vision service to enroll that face: ${err.message}. Is the camera turned on in Settings?`;
       }
 
       conversationHistory.push(`Assistant: ${enrollReplyText}`);
