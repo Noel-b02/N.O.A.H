@@ -1,6 +1,7 @@
 import io
 import os
 import tempfile
+from typing import Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -48,6 +49,33 @@ print(f"[speech] Loading Kokoro (lang_code={KOKORO_LANG_CODE}, voice={KOKORO_VOI
 kokoro_pipeline = KPipeline(lang_code=KOKORO_LANG_CODE)
 print("[speech] Kokoro pipeline loaded.")
 
+# English Kokoro voices selectable from Noah's Settings panel. A voice's first
+# letter is its accent ('b' British, 'a' American), which picks the
+# pronunciation pipeline; the second is f/m. Kept as an explicit allow-list
+# so /speak can't be asked to fetch arbitrary files from the voice repo.
+# Voices not used before are downloaded by Kokoro on first use (~0.5MB each).
+KOKORO_VOICES = [
+    "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
+    "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
+    "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore",
+    "af_nicole", "af_nova", "af_river", "af_sarah", "af_sky",
+    "am_adam", "am_echo", "am_eric", "am_fenrir", "am_liam", "am_michael",
+    "am_onyx", "am_puck", "am_santa",
+]
+KOKORO_MIN_SPEED, KOKORO_MAX_SPEED = 0.5, 2.0
+
+# One pronunciation pipeline per accent, all sharing the single loaded model
+# (a second KModel would double memory for no benefit).
+_pipelines = {KOKORO_LANG_CODE: kokoro_pipeline}
+
+
+def get_pipeline(voice: str) -> KPipeline:
+    lang = voice[0]
+    if lang not in _pipelines:
+        print(f"[speech] Creating Kokoro pipeline for lang_code={lang} (shares the loaded model)...")
+        _pipelines[lang] = KPipeline(lang_code=lang, model=kokoro_pipeline.model)
+    return _pipelines[lang]
+
 print("[speech] Warming up Kokoro...")
 try:
     _warmup_generator = kokoro_pipeline("hi", voice=KOKORO_VOICE, speed=KOKORO_SPEED)
@@ -66,6 +94,10 @@ class SpeakRequest(BaseModel):
     # separate sendAudio API instead, losing that UX). Confirmed live via a
     # real encode-then-decode round trip before relying on it.
     format: str = "wav"
+    # Optional per-request overrides (Noah's Settings panel). Omitted = the
+    # KOKORO_VOICE / KOKORO_SPEED defaults from the environment.
+    voice: Optional[str] = None
+    speed: Optional[float] = None
 
 
 @app.post("/transcribe")
@@ -109,10 +141,15 @@ async def speak(req: SpeakRequest):
     if not text:
         raise HTTPException(status_code=400, detail="text is required")
 
+    voice = req.voice or KOKORO_VOICE
+    if voice not in KOKORO_VOICES and voice != KOKORO_VOICE:
+        raise HTTPException(status_code=400, detail=f"Unknown voice '{voice}'.")
+    speed = KOKORO_SPEED if req.speed is None else min(KOKORO_MAX_SPEED, max(KOKORO_MIN_SPEED, req.speed))
+
     try:
         # Kokoro splits long text into chunks and yields (graphemes, phonemes,
         # audio) per chunk — concatenate them into one continuous clip.
-        generator = kokoro_pipeline(text, voice=KOKORO_VOICE, speed=KOKORO_SPEED)
+        generator = get_pipeline(voice)(text, voice=voice, speed=speed)
         audio_chunks = [audio for _, _, audio in generator]
 
         if not audio_chunks:
@@ -146,6 +183,17 @@ async def speak(req: SpeakRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.get("/voices")
+async def voices():
+    return {
+        "voices": KOKORO_VOICES,
+        "default_voice": KOKORO_VOICE,
+        "default_speed": KOKORO_SPEED,
+        "min_speed": KOKORO_MIN_SPEED,
+        "max_speed": KOKORO_MAX_SPEED,
+    }
 
 
 @app.get("/health")
