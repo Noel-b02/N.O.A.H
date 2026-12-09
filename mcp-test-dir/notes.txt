@@ -1,0 +1,1 @@
+This is a test file for Noah's MCP filesystem tool. The secret code word is PINEAPPLE-42.

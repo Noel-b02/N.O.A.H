@@ -21,3 +21,7 @@ vision/faces.json
 fusion-bridge/NoahFusionBridge/__pycache__/
 public/generated-models/
 public/generated-images/
+# Windows tray launcher (built locally by launcher/build.ps1)
+Noah.exe
+launcher/noah.ico
+logs/
