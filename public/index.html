@@ -4,7 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>N.O.A.H. Neural Matrix HUD</title>
-  <link rel="icon" type="image/png" href="/noah-icon.png">
+  <!-- Bump ?v= whenever launcher/make-icon.ps1's design changes: Edge caches
+       favicons per URL, so Noah's app window keeps showing the old one otherwise. -->
+  <link rel="icon" type="image/png" href="/noah-icon.png?v=core">
+
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- 3D preview for generated meshes (converted to .glb server-side — see
        convertMeshToGlb in server.ts, Fusion itself needs .obj instead). -->
