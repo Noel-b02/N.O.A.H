@@ -3126,25 +3126,27 @@ app.get('/api/settings', async (_req, res) => {
 
 let settingsUpdateInFlight = false;
 
-app.post('/api/settings', async (req, res) => {
-  const body = req.body as { voice?: string | null; speed?: number | null; visionEnabled?: boolean; cameraIndex?: number };
+interface NoahSettingsPatch { voice?: string | null; speed?: number | null; visionEnabled?: boolean; cameraIndex?: number }
 
+// Shared by the Settings panel (POST /api/settings) and chat requests like
+// "turn the camera off". Validates everything into a copy first, so a bad
+// field leaves nothing half-applied; null resets a setting to the .env
+// default. Returns an error (with HTTP status) or null on success.
+async function applyNoahSettingsPatch(body: NoahSettingsPatch): Promise<{ status: number; error: string } | null> {
   if (settingsUpdateInFlight) {
-    return res.status(429).json({ error: "Still applying the previous change — try again in a moment." });
+    return { status: 429, error: "Still applying the previous change — try again in a moment." };
   }
   settingsUpdateInFlight = true;
 
   try {
-    // Validate everything into a copy first, so a bad field leaves nothing
-    // half-applied. null resets a setting back to the .env default.
     const next: NoahSettings = { ...noahSettings };
     if (body.voice !== undefined) {
       if (body.voice === null || body.voice === "") {
         delete next.voice;
       } else {
         const catalog = await fetchVoiceCatalog();
-        if (!catalog) return res.status(503).json({ error: "The speech service isn't running, so the voice can't be changed right now." });
-        if (!catalog.voices.includes(body.voice)) return res.status(400).json({ error: `Unknown voice '${body.voice}'.` });
+        if (!catalog) return { status: 503, error: "The speech service isn't running, so the voice can't be changed right now." };
+        if (!catalog.voices.includes(body.voice)) return { status: 400, error: `Unknown voice '${body.voice}'.` };
         next.voice = body.voice;
       }
     }
@@ -3153,7 +3155,7 @@ app.post('/api/settings', async (req, res) => {
       if (body.speed === null) {
         delete next.speed;
       } else if (typeof body.speed !== "number" || !isFinite(body.speed) || body.speed < 0.5 || body.speed > 2) {
-        return res.status(400).json({ error: "speed must be between 0.5 and 2." });
+        return { status: 400, error: "speed must be between 0.5 and 2." };
       } else {
         next.speed = Math.round(body.speed * 100) / 100;
       }
@@ -3163,13 +3165,13 @@ app.post('/api/settings', async (req, res) => {
     const oldCamera = currentCameraIndex();
 
     if (body.visionEnabled !== undefined) {
-      if (typeof body.visionEnabled !== "boolean") return res.status(400).json({ error: "visionEnabled must be true or false." });
+      if (typeof body.visionEnabled !== "boolean") return { status: 400, error: "visionEnabled must be true or false." };
       next.visionEnabled = body.visionEnabled;
     }
 
     if (body.cameraIndex !== undefined) {
       if (!Number.isInteger(body.cameraIndex) || body.cameraIndex < 0 || body.cameraIndex > 9) {
-        return res.status(400).json({ error: "cameraIndex must be a whole number from 0 to 9." });
+        return { status: 400, error: "cameraIndex must be a whole number from 0 to 9." };
       }
       next.cameraIndex = body.cameraIndex;
     }
@@ -3187,14 +3189,179 @@ app.post('/api/settings', async (req, res) => {
     } else if (nowEnabled && currentCameraIndex() !== oldCamera) {
       await restartVisionService();
     }
-
-    res.json(await buildSettingsResponse());
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    return null;
   } finally {
     settingsUpdateInFlight = false;
   }
+}
+
+app.post('/api/settings', async (req, res) => {
+  try {
+    const failure = await applyNoahSettingsPatch(req.body as NoahSettingsPatch);
+    if (failure) return res.status(failure.status).json({ error: failure.error });
+    res.json(await buildSettingsResponse());
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
+
+// --- Changing settings by asking Noah ("talk a bit faster", "turn the
+// camera off", "use my headset mic") ---
+// Voice, speed and camera are Noah-wide and applied here on the server.
+// Mic, speaker, interrupting and spoken replies belong to the browser
+// window (localStorage), so they're sent back with the reply as
+// `clientSettings` for the window to apply — which also means they can't
+// be changed from Telegram.
+
+// Broad first pass: settings vocabulary plus something request-like. The
+// model call below makes the real decision, and anything it says isn't a
+// settings change carries on as normal chat.
+const SETTINGS_TOPIC_PATTERN = /\b(voices?|accent|speed|faster|slower|quicker|slowly|camera|webcam|face recognition|mic|microphone|speakers?|headphones|headset|output|input|interrupt(ing|ion)?|barge|spoken replies|out loud|aloud|mute|unmute)\b/i;
+const SETTINGS_REQUEST_PATTERN = /\b(change|switch|set|use|turn|make|enable|disable|stop|start|put|go back|reset|can you|could you|please|mute|unmute|talk|speak|play|route|send|move|let me|don'?t|i want|i'?d like)\b/i;
+// Relative speed wording, used to correct the model when it answers a
+// "talk faster" with an absolute number (seen live: it returned 1).
+const SPEED_FASTER_PATTERN = /\b(faster|quicker|more quickly|speed (it )?up)\b/i;
+const SPEED_SLOWER_PATTERN = /\b(slower|more slowly|slow (it )?down)\b/i;
+
+interface ClientSettingsChanges {
+  mic?: string;               // words naming the device, or "default"
+  speaker?: string;           // same
+  interrupt?: boolean;
+  interruptSensitivity?: "more" | "less";
+  spokenReplies?: "always" | "never" | "mic";
+}
+
+interface ParsedSettingsRequest {
+  voice?: string;                         // a catalog id, or "default"
+  speed?: number | "faster" | "slower" | "default";
+  camera?: boolean;
+  client: ClientSettingsChanges;
+}
+
+function describeVoice(id: string): string {
+  const accent = ({ b: "British", a: "American" } as Record<string, string>)[id[0]] ?? "";
+  const gender = ({ f: "female", m: "male" } as Record<string, string>)[id[1]] ?? "";
+  const names = id.split(",").map(p => p.slice(3).replace(/^./, c => c.toUpperCase())).join(" + ");
+  return `${names} (${accent} ${id.includes(",") ? "blend" : gender})`.replace(/\s+\)/, ")");
+}
+
+async function parseSettingsRequest(message: string): Promise<ParsedSettingsRequest | null> {
+  if (!SETTINGS_TOPIC_PATTERN.test(message) || !SETTINGS_REQUEST_PATTERN.test(message)) return null;
+
+  const catalog = await fetchVoiceCatalog();
+  const voiceList = catalog ? catalog.voices.map(v => `${v} = ${describeVoice(v)}`).join("; ") : "(speech service not running — voice can't change)";
+  const currentVoice = noahSettings.voice ?? catalog?.default_voice ?? "unknown";
+  const currentSpeed = noahSettings.speed ?? catalog?.default_speed ?? 1;
+
+  const prompt = `You turn a user's message to their voice assistant (Noah) into settings changes, if it asks for any.
+
+Settings Noah has:
+- voice: which voice Noah speaks with. Options: ${voiceList}. "default" = Noah's original voice. Current: ${currentVoice}.
+- speed: speaking speed, 0.5 to 2. Current: ${currentSpeed}. Use "faster"/"slower" for relative requests, a number for exact ones, "default" to reset.
+- camera: face recognition camera on (true) or off (false). Currently ${isVisionEnabled() ? "on" : "off"}.
+- mic: which microphone to listen on — the words the user used to name it (e.g. "headset", "seiren"), or "default" for the system default.
+- speaker: which output device Noah's voice plays on — the words naming it (e.g. "use my speakers" -> "speakers", "my headphones" -> "headphones"), or "default".
+Only use "default" for mic/speaker when the user actually says default, normal, usual or system.
+- interrupt: whether the user can interrupt Noah by talking while he speaks (true/false).
+- interruptSensitivity: "more" (easier to interrupt) or "less" (needs louder speech).
+- spokenReplies: "always" (read every reply out loud), "never" (text only), or "mic" (only after the user uses the mic).
+
+Only fill in settings the message clearly asks to change. Questions about settings, or messages that just mention these words (e.g. "send me a voice note", "what camera do you have?", "I love your voice"), are NOT settings requests.
+
+User message: ${JSON.stringify(message)}
+
+Reply with JSON only, no other text. Either {"settings": false} or {"settings": true, "changes": { ...only the settings to change }}`;
+
+  try {
+    const raw = await callOllamaModel(prompt, 200, CHAT_MODEL, 30000, 0);
+    const parsed = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? "{}");
+    if (parsed.settings !== true || !parsed.changes || typeof parsed.changes !== "object") return null;
+    const c = parsed.changes;
+    const result: ParsedSettingsRequest = { client: {} };
+
+    if (typeof c.voice === "string") {
+      const v = c.voice.trim();
+      if (v === "default" || (catalog && catalog.voices.includes(v))) result.voice = v;
+    }
+    if (typeof c.speed === "number" && isFinite(c.speed)) result.speed = Math.min(2, Math.max(0.5, c.speed));
+    else if (c.speed === "faster" || c.speed === "slower" || c.speed === "default") result.speed = c.speed;
+    // No number in the message means the user asked for a relative change,
+    // whatever the model returned.
+    if (result.speed !== undefined && result.speed !== "default" && !/\d/.test(message)) {
+      if (SPEED_FASTER_PATTERN.test(message)) result.speed = "faster";
+      else if (SPEED_SLOWER_PATTERN.test(message)) result.speed = "slower";
+    }
+    if (typeof c.camera === "boolean") result.camera = c.camera;
+    if (typeof c.mic === "string" && c.mic.trim()) result.client.mic = c.mic.trim().slice(0, 60);
+    if (typeof c.speaker === "string" && c.speaker.trim()) result.client.speaker = c.speaker.trim().slice(0, 60);
+    if (typeof c.interrupt === "boolean") result.client.interrupt = c.interrupt;
+    if (c.interruptSensitivity === "more" || c.interruptSensitivity === "less") result.client.interruptSensitivity = c.interruptSensitivity;
+    if (c.spokenReplies === "always" || c.spokenReplies === "never" || c.spokenReplies === "mic") result.client.spokenReplies = c.spokenReplies;
+
+    const anything = result.voice !== undefined || result.speed !== undefined || result.camera !== undefined || Object.keys(result.client).length > 0;
+    console.log("[settings] Parsed settings request:", JSON.stringify(result));
+    return anything ? result : null;
+  } catch (err: any) {
+    console.warn("[settings] Settings request parsing failed (treating as normal chat):", err.message);
+    return null;
+  }
+}
+
+// Applies the server-side part and writes Noah's reply. The reply only
+// claims what actually changed; window-side changes are described as being
+// passed to the window, which reports back if one can't be applied (e.g. no
+// matching device).
+async function applyChatSettingsRequest(req: ParsedSettingsRequest, fromTelegram: boolean): Promise<{ reply: string; clientSettings: ClientSettingsChanges | null }> {
+  const lines: string[] = [];
+  const patch: NoahSettingsPatch = {};
+  const catalog = await fetchVoiceCatalog();
+
+  if (req.voice !== undefined) patch.voice = req.voice === "default" ? null : req.voice;
+  if (req.speed !== undefined) {
+    const current = noahSettings.speed ?? catalog?.default_speed ?? 1;
+    patch.speed = req.speed === "default" ? null
+      : req.speed === "faster" ? Math.min(2, current + 0.15)
+      : req.speed === "slower" ? Math.max(0.5, current - 0.15)
+      : req.speed;
+  }
+  if (req.camera !== undefined) patch.visionEnabled = req.camera;
+
+  if (Object.keys(patch).length > 0) {
+    const failure = await applyNoahSettingsPatch(patch);
+    if (failure) {
+      lines.push(`I couldn't change that: ${failure.error}`);
+    } else {
+      if (req.voice !== undefined) {
+        const id = noahSettings.voice ?? catalog?.default_voice;
+        lines.push(req.voice === "default" ? "Back to my usual voice." : `Switched my voice to ${id ? describeVoice(id) : req.voice}.`);
+      }
+      if (req.speed !== undefined) {
+        const now = noahSettings.speed ?? catalog?.default_speed ?? 1;
+        lines.push(req.speed === "default" ? `Speaking speed is back to normal (${now}x).` : `Speaking speed is now ${now.toFixed(2)}x.`);
+      }
+      if (req.camera !== undefined) {
+        const running = await isVisionServiceRunning();
+        lines.push(req.camera
+          ? (running ? "Camera's on — face recognition is running." : "Camera's turned on — face recognition is starting up.")
+          : "Camera's off — I'm not using it at all now.");
+      }
+    }
+  }
+
+  const client = req.client;
+  const hasClient = Object.keys(client).length > 0;
+  if (hasClient && fromTelegram) {
+    lines.push("Mic, speaker, interrupting and spoken-reply settings belong to my window on your PC, so I can't change those from Telegram.");
+  } else if (hasClient) {
+    if (client.mic) lines.push(client.mic === "default" ? "Listening on the system default mic." : `Switching my mic to your ${client.mic}.`);
+    if (client.speaker) lines.push(client.speaker === "default" ? "Playing my voice on the system default output." : `Playing my voice through your ${client.speaker}.`);
+    if (client.interrupt !== undefined) lines.push(client.interrupt ? "You can interrupt me by talking again." : "I won't stop talking when you speak over me.");
+    if (client.interruptSensitivity) lines.push(client.interruptSensitivity === "more" ? "I'll stop for quieter speech now." : "You'll need to speak up a bit more to interrupt me.");
+    if (client.spokenReplies) lines.push({ always: "I'll read every reply out loud.", never: "I'll stick to text — no spoken replies.", mic: "I'll speak my replies after you use the mic." }[client.spokenReplies]);
+  }
+
+  return { reply: lines.join(" ") || "I couldn't work out which setting to change.", clientSettings: hasClient && !fromTelegram ? client : null };
+}
 
 // API: Enroll a face for facial recognition — forwards straight through to
 // the vision service as JSON, same proxying convention as /api/transcribe
@@ -3424,6 +3591,26 @@ app.post('/api/chat', async (req, res) => {
   const compareModelTokens = message.match(MODEL_NAME_TOKEN_PATTERN) ?? [];
   const looksLikeCompareModelsRequest = COMPARE_MODELS_TRIGGER_PATTERN.test(message) && compareModelTokens.length >= 2;
   console.log("LOOKS LIKE COMPARE MODELS REQUEST:", looksLikeCompareModelsRequest, "| tokens:", compareModelTokens);
+
+  // "Talk a bit faster" / "turn the camera off" / "use my headset mic" —
+  // changes a setting directly (see parseSettingsRequest). Checked before
+  // wantsModification, whose regex would otherwise take "change your voice"
+  // as a personality edit. Not a settings request → carries on as normal.
+  const settingsRequest = (looksLikeMeshEditRequest || looksLikeFaceEnrollRequest || looksLikeImageEditRequest || looksLikeCompareModelsRequest)
+    ? null
+    : await parseSettingsRequest(message);
+  if (settingsRequest) {
+    try {
+      const { reply, clientSettings } = await applyChatSettingsRequest(settingsRequest, channel === "telegram");
+      conversationHistory.push(`Assistant${channelTag}: ${reply}`);
+      saveHistory();
+      return res.json({ response: reply, hasProposedChanges: false, ...(clientSettings ? { clientSettings } : {}) });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    } finally {
+      requestInFlight = false;
+    }
+  }
 
   // "No changes to your personality" / "I didn't change anything" mention the
   // keyword while explicitly saying nothing should happen — without this,
@@ -3792,6 +3979,9 @@ app.post('/api/chat', async (req, res) => {
     // draft, or the ask-first offer appended after it) — without this the
     // model would happily say "I'll note that" while nothing is stored.
     (wantsModification ? "" : `Never say you have saved, noted, stored or will remember something — you can't save anything in this reply. If the user mentions a personal detail, just respond to it naturally.\n\n`) +
+    // Settings requests that were recognised never reach this prompt (see
+    // parseSettingsRequest), so any that do were missed — don't fake them.
+    `Never say you have changed a setting (your voice, speaking speed, camera, microphone, speaker, spoken replies). If asked to change one, say you didn't catch which setting to change and suggest phrasing it like "turn the camera off" or "talk faster", or using the SETTINGS panel.\n\n` +
 
     modificationInstructions +
     searchInstructions +
