@@ -95,7 +95,9 @@ async function main() {
   const created = run(dockerCli, [
     "run", "-d",
     "--name", CONTAINER_NAME,
-    "-p", "8080:8080",
+    // Host port 8888, not 8080: 8080 is a very common host port (e.g. qBittorrent's web UI)
+    // and a clash leaves the container "Up" with no working port mapping.
+    "-p", "8888:8080",
     "-v", `${CONFIG_DIR}:/etc/searxng`,
     "searxng/searxng:latest"
   ]);

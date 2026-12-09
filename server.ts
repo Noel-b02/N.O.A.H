@@ -32,7 +32,7 @@ const CODE_MODEL = process.env.OLLAMA_CODE_MODEL ?? "qwen3.5:9b";
 const EMBEDDING_MODEL = process.env.OLLAMA_EMBEDDING_MODEL ?? "nomic-embed-text";
 const EMBEDDINGS_URL = OLLAMA_URL.replace(/\/api\/generate$/, "/api/embeddings");
 
-const SEARXNG_URL = process.env.SEARXNG_URL ?? "http://localhost:8080";
+const SEARXNG_URL = process.env.SEARXNG_URL ?? "http://localhost:8888";
 const FUSION_BRIDGE_URL = process.env.FUSION_BRIDGE_URL ?? "http://localhost:9000";
 
 // Bambu Studio CLI (slicing) — see PRINTER_SETUP.md. Profile paths are left
