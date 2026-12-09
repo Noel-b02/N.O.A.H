@@ -107,7 +107,11 @@ powershell -File launcher\build.ps1
 This produces `Noah.exe` in the repo root (it uses the C# compiler that ships
 with Windows — nothing to install). Running it does what `npm run dev` does —
 starts Ollama and SearXNG if needed, starts the server, and opens the UI once
-it's ready — from a tray icon. Right-click the icon for Open / View log /
+it's ready — from a tray icon. The UI opens in its own standalone window
+(Microsoft Edge's app mode with a dedicated profile, so no tabs/address bar
+and its mic/camera permissions are separate from normal browsing); closing
+that window leaves Noah running in the tray, and launching again brings the
+window back. Right-click the icon for Open / Open in browser / View log /
 Restart / Start with Windows / Quit. Quit shuts Noah down the same way
 Ctrl+C does (archives the session, stops the speech and vision services), and
 `Noah.exe --quit` asks a running copy to quit. Output goes to `logs/noah.log`.

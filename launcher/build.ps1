@@ -25,6 +25,9 @@ $fmt.Alignment = 'Center'; $fmt.LineAlignment = 'Center'
 $g.DrawString('N', $font, (New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 0, 240, 255))), (New-Object System.Drawing.RectangleF 0, 1, $size, $size), $fmt)
 $g.Dispose()
 
+# Same image as the page favicon, so Noah's app window/taskbar entry shows it too.
+$bmp.Save((Join-Path $repoRoot 'public\noah-icon.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+
 $icoPath = Join-Path $PSScriptRoot 'noah.ico'
 $icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
 $fs = [System.IO.File]::Create($icoPath)

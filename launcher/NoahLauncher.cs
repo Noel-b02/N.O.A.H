@@ -47,8 +47,13 @@ namespace Noah
 
                 if (!createdNew)
                 {
-                    // Already running — just bring the UI up (unless this was an autostart duplicate).
-                    if (!background) TrayApp.OpenUi();
+                    // Already running — ask that instance to bring its window up
+                    // (unless this was an autostart duplicate).
+                    if (!background)
+                    {
+                        EventWaitHandle ev = new EventWaitHandle(false, EventResetMode.AutoReset, TrayApp.OpenEventName);
+                        ev.Set();
+                    }
                     return;
                 }
 
@@ -62,6 +67,7 @@ namespace Noah
     class TrayApp : ApplicationContext
     {
         public const string QuitEventName = "NOAH_Launcher_Quit";
+        public const string OpenEventName = "NOAH_Launcher_Open";
         const string Url = "http://localhost:3000";
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunValueName = "NOAH";
@@ -119,6 +125,9 @@ namespace Noah
             openItem.Font = new Font(openItem.Font, FontStyle.Bold);
             openItem.Click += delegate { OpenUi(); };
 
+            ToolStripMenuItem browserItem = new ToolStripMenuItem("Open in browser");
+            browserItem.Click += delegate { OpenInBrowser(); };
+
             ToolStripMenuItem logItem = new ToolStripMenuItem("View log");
             logItem.Click += delegate { OpenLog(); };
 
@@ -136,6 +145,7 @@ namespace Noah
             menu.Items.Add(statusItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(openItem);
+            menu.Items.Add(browserItem);
             menu.Items.Add(logItem);
             menu.Items.Add(restartItem);
             menu.Items.Add(new ToolStripSeparator());
@@ -165,6 +175,20 @@ namespace Noah
             });
             quitListener.IsBackground = true;
             quitListener.Start();
+
+            // Listen for a second launch (e.g. the desktop shortcut clicked while
+            // Noah is already running) — bring the existing window up instead.
+            EventWaitHandle openEvent = new EventWaitHandle(false, EventResetMode.AutoReset, OpenEventName);
+            Thread openListener = new Thread(delegate ()
+            {
+                while (true)
+                {
+                    openEvent.WaitOne();
+                    ui.Post(delegate { OpenUi(); }, null);
+                }
+            });
+            openListener.IsBackground = true;
+            openListener.Start();
 
             StartAll();
         }
@@ -196,7 +220,45 @@ namespace Noah
             tray.ShowBalloonTip(4000);
         }
 
-        public static void OpenUi()
+        // Opens Noah in its own standalone window: Microsoft Edge's app mode
+        // (no tabs or address bar), with a dedicated profile so the window, its
+        // mic/camera permissions and its cookies stay separate from normal
+        // browsing. If that window is already open it's brought to the front
+        // instead of opening a second one. Falls back to the default browser
+        // if Edge isn't installed.
+        void OpenUi()
+        {
+            try
+            {
+                IntPtr existing = FindUiWindow();
+                if (existing != IntPtr.Zero)
+                {
+                    if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+                    SetForegroundWindow(existing);
+                    return;
+                }
+
+                string edge = FindEdge();
+                if (edge == null) { OpenInBrowser(); return; }
+
+                Directory.CreateDirectory(UiProfileDir);
+                string args =
+                    "--app=" + Url +
+                    " --user-data-dir=\"" + UiProfileDir + "\"" +
+                    " --window-size=1440,900" +
+                    " --no-first-run --no-default-browser-check";
+                ProcessStartInfo psi = new ProcessStartInfo(edge, args);
+                psi.UseShellExecute = false;
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                Log("launcher: couldn't open app window (" + ex.Message + ") - falling back to the browser.");
+                OpenInBrowser();
+            }
+        }
+
+        static void OpenInBrowser()
         {
             try
             {
@@ -206,6 +268,63 @@ namespace Noah
             }
             catch { }
         }
+
+        static string UiProfileDir
+        {
+            get
+            {
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NOAH", "ui-profile");
+            }
+        }
+
+        static string FindEdge()
+        {
+            string[] candidates = {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe")
+            };
+            foreach (string c in candidates) if (File.Exists(c)) return c;
+            return null;
+        }
+
+        // The window belongs to the Edge "browser" process started with our
+        // dedicated profile — find it by command line (renderer/GPU helper
+        // processes carry a --type= flag and own no top-level window).
+        static IntPtr FindUiWindow()
+        {
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher(
+                    "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedge.exe'"))
+                {
+                    foreach (ManagementObject mo in s.Get())
+                    {
+                        string cmd = mo["CommandLine"] as string;
+                        if (cmd == null) continue;
+                        if (cmd.IndexOf(UiProfileDir, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        if (cmd.IndexOf("--type=", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                        try
+                        {
+                            using (Process p = Process.GetProcessById(Convert.ToInt32(mo["ProcessId"])))
+                            {
+                                if (p.MainWindowHandle != IntPtr.Zero) return p.MainWindowHandle;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return IntPtr.Zero;
+        }
+
+        const int SW_RESTORE = 9;
+        [DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")]
+        static extern bool IsIconic(IntPtr hWnd);
 
         void OpenLog()
         {
