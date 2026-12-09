@@ -5439,12 +5439,36 @@ Now generate code for this request: "${message}"`;
       stickySearchContext = searchContext;
       stickySearchTurnsRemaining = STICKY_RECALL_FOLLOWUP_TURNS;
 
-      const followUpPrompt = `System Instruction:\n${metaSystemInstruction}\n\n` + searchContext + `Conversation History:\n${recentHistory}\n\n` + `User Request:\n${message}`;
+      // The search has already happened, so the "reply with [SEARCH: ...]"
+      // instruction is taken out of this second prompt. Left in, the model
+      // sometimes asked to search again when the results were thin (seen
+      // live with a weather question), and that raw tag was shown as
+      // Noah's reply.
+      const followUpSystemInstruction = searchInstructions
+        ? metaSystemInstruction.replace(searchInstructions, "")
+        : metaSystemInstruction;
+      const followUpPrompt = `System Instruction:\n${followUpSystemInstruction}\n\n` + searchContext +
+        `You have already searched the web for this — do not output a [SEARCH: ...] tag. Answer from the results above, or say honestly that they didn't answer it.\n\n` +
+        `Conversation History:\n${recentHistory}\n\n` + `User Request:\n${message}`;
 
       aiResponse = await callOllama(followUpPrompt, isComplex ? 3000 : 400, wantsDeeperThinking);
 
       console.log("FINAL AI RESPONSE AFTER SEARCH:");
       console.log(aiResponse);
+
+      // Safety net: never show a raw search tag. Strip it, and if nothing's
+      // left, say what happened instead.
+      if (SEARCH_TAG_PATTERN.test(aiResponse)) {
+        console.warn("[search] Model asked to search again after getting results — not showing the tag.");
+        const withoutTag = aiResponse.replace(new RegExp(SEARCH_TAG_PATTERN.source, "gi"), "").trim();
+        if (withoutTag) {
+          aiResponse = withoutTag;
+        } else if (results.length > 0) {
+          aiResponse = `I searched for "${searchQuery}" but the results didn't clearly answer it. The closest match was "${results[0].title}" (${results[0].url}).`;
+        } else {
+          aiResponse = `I searched for "${searchQuery}" but couldn't find anything — the search came back empty.`;
+        }
+      }
     }
 
     clearTimeout(timeout);
