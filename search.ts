@@ -8,7 +8,7 @@
 // from avoids that entirely, matching how mcp.ts/telegram.ts are already
 // leaf modules server.ts imports from, never the reverse.
 
-const SEARXNG_URL = process.env.SEARXNG_URL ?? "http://localhost:8080";
+const SEARXNG_URL = process.env.SEARXNG_URL ?? "http://localhost:8888";
 
 export interface WebSearchResult {
   title: string;
