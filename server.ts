@@ -177,6 +177,36 @@ const STICKY_RECALL_FOLLOWUP_TURNS = 3;
 // original question, not just its own text summary from conversation history.
 let stickySearchContext = "";
 let stickySearchTurnsRemaining = 0;
+// What that search was about (the user's question + the query used), so a
+// later message can be checked against it — see isRelatedToLastSearch().
+let stickySearchTopic = "";
+
+// Clear-cut follow-ups that don't need a model call to recognise.
+const OBVIOUS_SEARCH_FOLLOWUP_PATTERN = /\b(links?|sources?|sites?|websites?|urls?|where did you (get|find|read)|tell me more|more (about|on|details|info)|what else|which (one|site|article))\b/i;
+
+// The sticky results used to be reused for ANY of the next 3 messages —
+// seen live: "what did Glasgow City Council vote on this week?" right after
+// a darts search was answered from the darts results ("my search results
+// were limited to darts tournaments") instead of searching again. Never
+// throws; if the check fails it errs on the side of a fresh answer.
+async function isRelatedToLastSearch(message: string): Promise<boolean> {
+  if (OBVIOUS_SEARCH_FOLLOWUP_PATTERN.test(message)) return true;
+  const prompt = `A voice assistant recently searched the web to answer a question. Decide whether the user's new message continues that same topic (asking more about it, about its details or sources, or referring back to it with words like "that", "it", "they"), or starts a different subject.
+
+Earlier: ${stickySearchTopic}
+New message: ${JSON.stringify(message)}
+
+Reply with exactly one word: FOLLOWUP or NEW.`;
+  try {
+    const raw = await callOllamaModel(prompt, 5, CHAT_MODEL, 20000, 0);
+    const related = /FOLLOWUP/i.test(raw) && !/\bNEW\b/i.test(raw);
+    console.log(`[search] Follow-up check: ${related ? "same topic — reusing results" : "new subject — dropping old results"} (model said ${JSON.stringify(raw.trim())})`);
+    return related;
+  } catch (err: any) {
+    console.warn("[search] Follow-up check failed (treating as a new subject):", err.message);
+    return false;
+  }
+}
 
 interface PendingPrintJob {
   gcodePath: string;
@@ -309,6 +339,7 @@ function archiveSession(reason: "startup" | "manual", archivedAt: Date = new Dat
   stickyRecallTurnsRemaining = 0;
   stickySearchContext = "";
   stickySearchTurnsRemaining = 0;
+  stickySearchTopic = "";
   pendingPrintJob = null;
 
   console.log(`Archived session (${reason}) -> ${archivePath}`);
@@ -3949,7 +3980,16 @@ app.post('/api/chat', async (req, res) => {
   // are tested directly (not via looksLikeFusionRequest/looksLikeImageGenRequest,
   // which aren't computed yet) for the same TDZ-ordering reason
   // looksLikeImageEditRequest carries its own self-contained exclusion above.
-  const isStickySearchFollowup = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickySearchTurnsRemaining > 0;
+  const couldBeStickySearchFollowup = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickySearchTurnsRemaining > 0;
+  // Only actually a follow-up if it's about what was searched. A new
+  // subject drops the old results altogether, so it (and later messages)
+  // get normal handling — including a fresh search if needed.
+  const isStickySearchFollowup = couldBeStickySearchFollowup && await isRelatedToLastSearch(message);
+  if (couldBeStickySearchFollowup && !isStickySearchFollowup) {
+    stickySearchContext = "";
+    stickySearchTurnsRemaining = 0;
+    stickySearchTopic = "";
+  }
 
   const looksLikeFusionRequest = !looksLikeMeshEditRequest && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !isStickySearchFollowup && FUSION_TRIGGER_PATTERN.test(message);
 
@@ -5285,6 +5325,7 @@ Now generate code for this request: "${message}"`;
       // "give me the link to the sites you used".
       stickySearchContext = recallContext;
       stickySearchTurnsRemaining = STICKY_RECALL_FOLLOWUP_TURNS;
+      stickySearchTopic = `The user asked for today's news headlines (${JSON.stringify(message)}).`;
     } else if (looksLikeSearchQuery) {
       // Searching with the raw message tanks result quality — conversational
       // filler ("Hey Noah, I should have granted you...") dilutes relevance
@@ -5308,6 +5349,7 @@ Now generate code for this request: "${message}"`;
       // "give me the link to the sites you used".
       stickySearchContext = recallContext;
       stickySearchTurnsRemaining = STICKY_RECALL_FOLLOWUP_TURNS;
+      stickySearchTopic = `The user asked ${JSON.stringify(message)}; the web search was for "${searchQuery}".`;
     } else if (isStickySearchFollowup) {
       recallContext = stickySearchContext.replace(
         "Don't list the URLs unless asked — but if the user later asks for the link(s)/source(s), use the exact URLs shown above. Never invent a URL that isn't listed there.",
@@ -5438,6 +5480,7 @@ Now generate code for this request: "${message}"`;
       // Keep these results (with real URLs) available for a follow-up like "give me the link to the sites you used".
       stickySearchContext = searchContext;
       stickySearchTurnsRemaining = STICKY_RECALL_FOLLOWUP_TURNS;
+      stickySearchTopic = `The user asked ${JSON.stringify(message)}; the web search was for "${searchQuery}".`;
 
       // The search has already happened, so the "reply with [SEARCH: ...]"
       // instruction is taken out of this second prompt. Left in, the model
