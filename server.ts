@@ -8,6 +8,7 @@ import { startTelegramBot } from './telegram';
 import { startMcpServers, stopMcpServers, getMcpToolsDescription, callMcpTool, hasMcpTools } from './mcp';
 import { webSearch, WebSearchResult } from './search';
 import { callOllamaModel } from './ollama';
+import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 
 dotenv.config();
@@ -25,7 +26,23 @@ const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://localhost:11434/api/generat
 const SPEECH_SERVICE_URL = process.env.SPEECH_SERVICE_URL ?? "http://localhost:5001";
 const VISION_SERVICE_URL = process.env.VISION_SERVICE_URL ?? "http://localhost:5002";
 
-const CHAT_MODEL = process.env.OLLAMA_CHAT_MODEL ?? "qwen3.5:4b";
+// noah:4b is qwen3.5:4b fine-tuned on Noah's background jobs (memory,
+// settings, search follow-up/query, compare extraction — see distill/), which
+// it gets right far more often than the stock model, while chatting the same.
+// It isn't on the Ollama registry, so on a PC that hasn't built it this falls
+// back to the stock model.
+function pickChatModel(): string {
+  if (process.env.OLLAMA_CHAT_MODEL) return process.env.OLLAMA_CHAT_MODEL;
+  try {
+    const list = execFileSync("ollama", ["list"], { stdio: "pipe", timeout: 10000 }).toString();
+    if (/^noah:4b\s/m.test(list)) return "noah:4b";
+    console.log("noah:4b isn't installed — using qwen3.5:4b for chat (see distill/Modelfile to build it).");
+  } catch {
+    console.log("Couldn't check for noah:4b (is Ollama running?) — using qwen3.5:4b for chat.");
+  }
+  return "qwen3.5:4b";
+}
+const CHAT_MODEL = pickChatModel();
 const CODE_MODEL = process.env.OLLAMA_CODE_MODEL ?? "qwen3.5:9b";
 // Only needed for document Q&A (see extractDocumentText/chunkText below) —
 // chat itself works fine without this model ever being pulled.
@@ -152,9 +169,6 @@ let stickySearchTurnsRemaining = 0;
 // later message can be checked against it — see isRelatedToLastSearch().
 let stickySearchTopic = "";
 
-// Clear-cut follow-ups that don't need a model call to recognise.
-const OBVIOUS_SEARCH_FOLLOWUP_PATTERN = /\b(links?|sources?|sites?|websites?|urls?|where did you (get|find|read)|tell me more|more (about|on|details|info)|what else|which (one|site|article))\b/i;
-
 // The sticky results used to be reused for ANY of the next 3 messages —
 // seen live: "what did Glasgow City Council vote on this week?" right after
 // a darts search was answered from the darts results ("my search results
@@ -162,12 +176,7 @@ const OBVIOUS_SEARCH_FOLLOWUP_PATTERN = /\b(links?|sources?|sites?|websites?|url
 // throws; if the check fails it errs on the side of a fresh answer.
 async function isRelatedToLastSearch(message: string): Promise<boolean> {
   if (OBVIOUS_SEARCH_FOLLOWUP_PATTERN.test(message)) return true;
-  const prompt = `A voice assistant recently searched the web to answer a question. Decide whether the user's new message continues that same topic (asking more about it, about its details or sources, or referring back to it with words like "that", "it", "they"), or starts a different subject.
-
-Earlier: ${stickySearchTopic}
-New message: ${JSON.stringify(message)}
-
-Reply with exactly one word: FOLLOWUP or NEW.`;
+  const prompt = searchFollowupPrompt({ topic: stickySearchTopic, message });
   try {
     const raw = await callOllamaModel(prompt, 5, CHAT_MODEL, 20000, 0);
     const related = /FOLLOWUP/i.test(raw) && !/\bNEW\b/i.test(raw);
@@ -556,9 +565,9 @@ function loadMemory(): string {
 }
 
 // --- Picking up personal details in conversation (ask first) ---
-// Cheap first pass so the extra model call only runs on messages that talk
-// about the user's own life ("my sister...", "I work at...", "I'm allergic").
-const PERSONAL_DETAIL_HINT_PATTERN = /\b(my|mine|our|i'?m|i am|i'?ve|we'?re|we have|i\s+(just\s+|recently\s+|finally\s+)?(have|had|was|work|live|moved|got|started|joined|left|quit|bought|adopted|married|graduated|turned|own|drive|study|play|like|love|hate|prefer|can'?t (eat|stand)))\b/i;
+// PERSONAL_DETAIL_HINT_PATTERN (backgroundPrompts.ts) is a cheap first pass
+// so the extra model call only runs on messages that talk about the user's
+// own life ("my sister...", "I work at...", "I'm allergic").
 const MEMORY_FACT_KEY_PATTERN = /^[a-z][a-z0-9_]{0,59}$/;
 
 function readMemoryFacts(): Record<string, unknown> {
@@ -579,42 +588,7 @@ async function suggestMemoryFact(message: string, explicit = false): Promise<Pen
   if (!explicit && !PERSONAL_DETAIL_HINT_PATTERN.test(message)) return null;
 
   const facts = readMemoryFacts();
-  const responseFormat = `Reply with JSON only, no other text:
-{"remember": true, "key": "snake_case_name", "value": "the fact's value", "phrase": "short second-person phrasing, e.g. your sister's name is Amy"}
-If it updates something already known (e.g. a new job), reuse that key.`;
-
-  // An explicit request gets its own prompt rather than the "is this worth
-  // remembering?" one below — confirmed live that the judging criteria
-  // (e.g. "not temporary plans") overrode an added "the user asked"
-  // note, so "remember I've got a dentist appointment on Tuesday" was
-  // dropped.
-  const prompt = explicit
-    ? `The user asked their personal assistant to remember something. Extract exactly what they want remembered, whatever it is (including appointments and plans). Today is ${new Date().toDateString()} — turn relative dates like "Tuesday" or "next week" into a specific date in the value.
-
-Already known (JSON): ${JSON.stringify(facts)}
-
-User message: ${JSON.stringify(message)}
-
-${responseFormat}
-If there's genuinely nothing to remember in the message, reply {"remember": false}.`
-    : `You decide whether a message from the user contains a lasting personal fact about them that a personal assistant should remember long-term.
-
-Worth remembering: names of family, partners, friends and pets; their job; where they live; birthdays; allergies and dietary needs; hobbies and things they regularly do; strong lasting preferences; important ongoing commitments.
-Look for the lasting fact even when the message is mainly about a passing event. Examples:
-- "My sister's name is Amy and she's visiting next weekend" -> key "sister_name", value "Amy", phrase "your sister's name is Amy"
-- "My dog Rex just learned to sit!" -> key "dog_name", value "Rex", phrase "your dog is called Rex"
-- "Just started a new job at Microsoft" -> key "employer", value "Microsoft", phrase "you work at Microsoft"
-NOT worth remembering: temporary states or events on their own (tired today, what they're eating, this week's plans), opinions about the current topic, questions, facts about public figures, and anything already known below with the same meaning.
-
-Already known (JSON): ${JSON.stringify(facts)}
-
-User message: ${JSON.stringify(message)}
-
-Reply with JSON only, no other text. Either:
-{"remember": false}
-or
-{"remember": true, "key": "snake_case_name", "value": "the fact's value", "phrase": "short second-person phrasing, e.g. your sister's name is Amy"}
-If it updates something already known (e.g. a new job), reuse that key. Pick the single most important fact.`;
+  const prompt = memoryFactPrompt({ message, explicit, facts, today: new Date() });
 
   try {
     // Temperature 0: the same message should get the same decision.
@@ -2855,11 +2829,9 @@ app.post('/api/settings', async (req, res) => {
 // `clientSettings` for the window to apply — which also means they can't
 // be changed from Telegram.
 
-// Broad first pass: settings vocabulary plus something request-like. The
-// model call below makes the real decision, and anything it says isn't a
-// settings change carries on as normal chat.
-const SETTINGS_TOPIC_PATTERN = /\b(voices?|accent|speed|faster|slower|quicker|slowly|camera|webcam|face recognition|mic|microphone|speakers?|headphones|headset|output|input|interrupt(ing|ion)?|barge|spoken replies|out loud|aloud|mute|unmute)\b/i;
-const SETTINGS_REQUEST_PATTERN = /\b(change|switch|set|use|turn|make|enable|disable|stop|start|put|go back|reset|can you|could you|please|mute|unmute|talk|speak|play|route|send|move|let me|don'?t|i want|i'?d like)\b/i;
+// SETTINGS_TOPIC_PATTERN/SETTINGS_REQUEST_PATTERN (backgroundPrompts.ts) are a
+// broad first pass: the model call below makes the real decision, and
+// anything it says isn't a settings change carries on as normal chat.
 // Relative speed wording, used to correct the model when it answers a
 // "talk faster" with an absolute number (seen live: it returned 1).
 const SPEED_FASTER_PATTERN = /\b(faster|quicker|more quickly|speed (it )?up)\b/i;
@@ -2880,13 +2852,6 @@ interface ParsedSettingsRequest {
   client: ClientSettingsChanges;
 }
 
-function describeVoice(id: string): string {
-  const accent = ({ b: "British", a: "American" } as Record<string, string>)[id[0]] ?? "";
-  const gender = ({ f: "female", m: "male" } as Record<string, string>)[id[1]] ?? "";
-  const names = id.split(",").map(p => p.slice(3).replace(/^./, c => c.toUpperCase())).join(" + ");
-  return `${names} (${accent} ${id.includes(",") ? "blend" : gender})`.replace(/\s+\)/, ")");
-}
-
 async function parseSettingsRequest(message: string): Promise<ParsedSettingsRequest | null> {
   if (!SETTINGS_TOPIC_PATTERN.test(message) || !SETTINGS_REQUEST_PATTERN.test(message)) return null;
 
@@ -2895,24 +2860,7 @@ async function parseSettingsRequest(message: string): Promise<ParsedSettingsRequ
   const currentVoice = noahSettings.voice ?? catalog?.default_voice ?? "unknown";
   const currentSpeed = noahSettings.speed ?? catalog?.default_speed ?? 1;
 
-  const prompt = `You turn a user's message to their voice assistant (Noah) into settings changes, if it asks for any.
-
-Settings Noah has:
-- voice: which voice Noah speaks with. Options: ${voiceList}. "default" = Noah's original voice. Current: ${currentVoice}.
-- speed: speaking speed, 0.5 to 2. Current: ${currentSpeed}. Use "faster"/"slower" for relative requests, a number for exact ones, "default" to reset.
-- camera: face recognition camera on (true) or off (false). Currently ${isVisionEnabled() ? "on" : "off"}.
-- mic: which microphone to listen on — the words the user used to name it (e.g. "headset", "seiren"), or "default" for the system default.
-- speaker: which output device Noah's voice plays on — the words naming it (e.g. "use my speakers" -> "speakers", "my headphones" -> "headphones"), or "default".
-Only use "default" for mic/speaker when the user actually says default, normal, usual or system.
-- interrupt: whether the user can interrupt Noah by talking while he speaks (true/false).
-- interruptSensitivity: "more" (easier to interrupt) or "less" (needs louder speech).
-- spokenReplies: "always" (read every reply out loud), "never" (text only), or "mic" (only after the user uses the mic).
-
-Only fill in settings the message clearly asks to change. Questions about settings, or messages that just mention these words (e.g. "send me a voice note", "what camera do you have?", "I love your voice"), are NOT settings requests.
-
-User message: ${JSON.stringify(message)}
-
-Reply with JSON only, no other text. Either {"settings": false} or {"settings": true, "changes": { ...only the settings to change }}`;
+  const prompt = settingsPrompt({ message, voiceList, currentVoice, currentSpeed, cameraOn: isVisionEnabled() });
 
   try {
     const raw = await callOllamaModel(prompt, 200, CHAT_MODEL, 30000, 0);
@@ -3725,8 +3673,9 @@ app.post('/api/chat', async (req, res) => {
         return res.json({ response: compareReplyText, hasProposedChanges: false });
       }
 
-      const promptExtractionPrompt = `Extract just the actual question or task the user wants both models to answer, stripped of any "compare X and Y" framing. Reply with ONLY that question/task text and nothing else.\n\nRequest: "${message}"`;
-      const rawComparePrompt = await callOllama(promptExtractionPrompt, 40);
+      const promptExtractionPrompt = compareQuestionPrompt(message);
+      // CHAT_MODEL rather than this turn's model: noah:4b is trained for this.
+      const rawComparePrompt = await callOllama(promptExtractionPrompt, 40, false, undefined, CHAT_MODEL);
       const comparePrompt = rawComparePrompt.replace(/["'\n]+/g, " ").trim() || message;
       console.log("EXTRACTED COMPARISON PROMPT:", comparePrompt);
 
@@ -4291,7 +4240,9 @@ Now generate code for this request: "${message}"`;
       const visionPrompt = `${personality}\n\nAn image is attached to this message and you can see it directly — for this request you have real vision input, not just text. Describe or answer based on what is actually visible. Never claim you can't see images or that you're text-only; that would be false here.\n\nUser: ${message}`;
       let visionReply: string;
       try {
-        visionReply = await callOllama(visionPrompt, 500, false, [attachedImage!.base64]);
+        // CODE_MODEL: noah:4b is text-only (built without the vision part),
+        // and qwen3.5:9b can see images.
+        visionReply = await callOllama(visionPrompt, 500, false, [attachedImage!.base64], CODE_MODEL);
       } catch (err: any) {
         visionReply = `I had trouble looking at that image: ${err.message}`;
       }
@@ -4481,8 +4432,9 @@ Now generate code for this request: "${message}"`;
       // filler ("Hey Noah, I should have granted you...") dilutes relevance
       // ranking and returns homepages instead of actual content. Have the
       // model distill a real search query first.
-      const queryExtractionPrompt = `Extract a short, focused web search query (3-8 words, no quotes or extra punctuation) that would find the answer to this request. Reply with ONLY the query text and nothing else.\n\nRequest: "${message}"`;
-      const rawQuery = await callOllama(queryExtractionPrompt, 30);
+      const queryExtractionPrompt = searchQueryPrompt(message);
+      // CHAT_MODEL rather than this turn's model: noah:4b is trained for this.
+      const rawQuery = await callOllama(queryExtractionPrompt, 30, false, undefined, CHAT_MODEL);
       const searchQuery = rawQuery.replace(/["'\n]+/g, " ").trim() || message;
 
       console.log("PROACTIVE WEB SEARCH TRIGGERED — extracted query:", searchQuery);
@@ -4612,8 +4564,8 @@ Now generate code for this request: "${message}"`;
         console.log("WEB SEARCH REQUESTED (via tag):", searchQuery);
       } else {
         console.log("MODEL SOUNDED UNCERTAIN — retrying with search. Raw response was:", aiResponse);
-        const queryExtractionPrompt = `Extract a short, focused web search query (3-8 words, no quotes or extra punctuation) that would find the answer to this request. Reply with ONLY the query text and nothing else.\n\nRequest: "${message}"`;
-        const rawQuery = await callOllama(queryExtractionPrompt, 30);
+        const queryExtractionPrompt = searchQueryPrompt(message);
+        const rawQuery = await callOllama(queryExtractionPrompt, 30, false, undefined, CHAT_MODEL);
         searchQuery = rawQuery.replace(/["'\n]+/g, " ").trim() || message;
         console.log("EXTRACTED QUERY:", searchQuery);
       }

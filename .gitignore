@@ -27,3 +27,9 @@ logs/
 
 # Noah-wide settings saved from the Settings panel (voice, camera)
 settings.json
+
+# Distillation data: test cases and training examples include personal details from chats
+distill/data/
+# Trained model weights and training environment
+distill/out/
+distill/venv/
