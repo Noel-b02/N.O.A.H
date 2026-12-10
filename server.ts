@@ -4,6 +4,7 @@ import { execFileSync, execFile, spawn, ChildProcess } from 'child_process';
 import path from 'path';
 import dotenv from 'dotenv';
 import { randomUUID } from 'crypto';
+import { Readable } from 'stream';
 import { startTelegramBot } from './telegram';
 import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSummary, callMcpTool, hasMcpTools } from './mcp';
 import { webSearch, WebSearchResult } from './search';
@@ -1720,6 +1721,148 @@ function extractEnrollName(message: string): string | null {
   return null;
 }
 
+// --- Face enrolment & management by chat ---
+
+// The owner's name from memory.json ("Noel"), for "scan my face".
+function ownerName(): string | null {
+  try {
+    const owner = JSON.parse(loadMemory())?.owner;
+    return typeof owner === "string" && owner.trim() ? owner.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+const SELF = "@self";
+const NOT_A_PERSON =/^(i|me|you|we|they|it|noah|the|a|an|this|that|okay|ok|yes|no|fine|good|great|nice|right|done|true|nothing|everyone|someone|nobody|today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday)$/i;
+const tidyName = (name: string) => name.trim().split(/\s+/).map(w => w[0].toUpperCase() + w.slice(1)).join(" ");
+
+// "scan my face" / "remember Sarah's face" / "enrol me" / "add more samples
+// of me" — enrolment from the live camera (or from an attached photo, if
+// there is one). Returns who to enrol: a name, "?" for "her/his/their face"
+// with no name given, SELF for "my face" / "me" (whoever is talking — see
+// resolveSpeaker), or null if it isn't a face-scan request.
+function liveEnrollTarget(message: string): string | null {
+  // "scan my face for a 3D print" is a 3D job, not face recognition.
+  if (/\b(3d|mesh|model|print(ing|er)?|stl|bust|sculpt\w*|fusion)\b/i.test(message)) return null;
+  let m = message.match(/\b(?:scan|remember|learn|enrol+|register|memori[sz]e|save|rescan|re-scan|redo)\s+(?:(my|his|her|their)|([a-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+face\b/i);
+  if (m) {
+    if (m[1]) return m[1].toLowerCase() === "my" ? SELF : (extractEnrollName(message) ?? "?");
+    if (!NOT_A_PERSON.test(m[2])) return tidyName(m[2]);
+  }
+  if (/\benrol+\s+me\b|\b(?:do|start|run)\s+(?:a\s+|my\s+)?face\s+scan\b/i.test(message)) return SELF;
+  m = message.match(/\b(?:add|take|get)\s+(?:some\s+)?more\s+(?:face\s+)?(?:samples|photos|pictures|scans)\s+(?:of|for)\s+(me|my face|[a-z][\w'-]*)/i);
+  if (m) return /^(me|my face)$/i.test(m[1]) ? SELF : NOT_A_PERSON.test(m[1]) ? null : tidyName(m[1]);
+  m = message.match(/\b(?:improve|update|redo)\s+(?:(my)|([a-z][\w'-]*)'s)\s+face\s+(?:scan|recognition|enrol+ment)/i);
+  if (m) return m[1] ? SELF : NOT_A_PERSON.test(m[2]) ? null : tidyName(m[2]);
+  return null;
+}
+
+// "That's Sarah" / "this is my friend Sarah" / "her name is Sarah" right
+// after Noah saw someone he doesn't know. The name must be capitalised (as
+// typed or transcribed), so "that's great" / "it's fine" don't count.
+function strangerName(message: string): string | null {
+  const m = message.match(/\b(?:[Tt]hat'?s|[Tt]hat is|[Tt]his is|[Ii]t'?s|[Ii]t is|[Mm]eet|(?:[Hh]is|[Hh]er|[Tt]heir) name(?:'s| is))\s+(?:(?:my|our)\s+(?:[a-z]+\s+){0,2})?([A-Z][a-z-]+(?:\s[A-Z][a-z-]+)?)(?=\s*(?:[.!?,]|$)|\s+(?:from|who|and|my|our|she|he|they)\b)/);
+  if (!m || NOT_A_PERSON.test(m[1].split(" ")[0])) return null;
+  return m[1];
+}
+
+const FACE_LIST_PATTERN = /\b(whose faces|which faces|what faces|who (can|do) you recogni[sz]e|(list|show me|tell me)( all)? (the )?(faces|people) you (know|recogni[sz]e)|faces (do|have) you (know|saved|got|enrolled)|who('s| is) (enrolled|in face recognition))\b|^\s*who do you know\??\s*$/i;
+
+// "forget Sarah's face" / "delete my face" / "remove Joshua from face recognition"
+function faceToForget(message: string): string | null {
+  const m = message.match(/\b(?:forget|delete|remove|erase|wipe)\s+(?:(my)|([a-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+face\b/i)
+    ?? message.match(/\b(?:forget|delete|remove|erase|wipe)\s+()([a-z][\w'-]*)\s+from\s+(?:face recognition|your faces|the faces|facial recognition)\b/i);
+  if (!m) return null;
+  if (m[1]) return SELF;
+  return NOT_A_PERSON.test(m[2]) ? null : tidyName(m[2]);
+}
+
+async function visionFetch(pathname: string, init?: RequestInit, timeoutMs = 4000): Promise<{ ok: boolean; status: number; data: any }> {
+  const res = await fetch(`${VISION_SERVICE_URL}${pathname}`, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+
+// A name as already enrolled: same name in any case, or a short form of
+// exactly one enrolled name ("Josh" -> "Joshua"). Otherwise the name as given.
+function resolveKnownName(name: string): string {
+  const lower = name.toLowerCase();
+  const names = enrolledFaces().map(f => f.name);
+  const exact = names.find(n => n.toLowerCase() === lower);
+  if (exact) return exact;
+  const longer = names.filter(n => lower.length >= 3 && n.toLowerCase().startsWith(lower));
+  return longer.length === 1 ? longer[0] : tidyName(name);
+}
+
+// "This is Joshua, scan my face" / "I'm Josh" / "my name is Sarah" — the
+// speaker naming themselves. Capitalised (as typed or transcribed) so
+// "I'm going to..." / "it's fine" don't count.
+function selfIntroName(message: string): string | null {
+  const m = message.match(/\b(?:[Tt]his is|[Ii]t'?s|[Ii]t is|[Ii]'?m|[Ii] am|[Mm]y name(?:'s| is))\s+([A-Z][a-z-]+)\b(?!')/);
+  return m && !NOT_A_PERSON.test(m[1]) ? m[1] : null;
+}
+
+// Who "my face" / "me" means: whoever is talking, not always the owner —
+// a name they give, else whoever the camera recognises right now, else the
+// owner if the camera sees nobody. "?" when it's someone the camera
+// doesn't know ("?self": Noah asks their name instead of guessing).
+async function resolveSpeaker(message: string): Promise<string> {
+  const intro = selfIntroName(message);
+  if (intro) return resolveKnownName(intro);
+  try {
+    const r = await visionFetch("/status", undefined, 1500);
+    const identity = r.ok ? r.data?.identity : null;
+    if (identity === "unknown") return "?self";
+    if (typeof identity === "string" && identity) return identity;
+  } catch {
+    // camera off / service down — fall back to the owner
+  }
+  return ownerName() ?? "?self";
+}
+
+// The vision service's error detail as text (it's an object for 409s).
+const visionError = (data: any, fallback: string) =>
+  typeof data?.detail === "string" ? data.detail : data?.detail?.message ?? fallback;
+
+// "That face looks like Joshua — save it as Sarah anyway?" and "Forget
+// Joshua's face?" wait for a yes on the next message.
+let pendingFaceConfirm:
+  | { kind: "photo"; name: string; base64: string; mimeType: string; createdAt: number }
+  | { kind: "recent"; name: string; createdAt: number }
+  | { kind: "forget"; name: string; createdAt: number }
+  | { kind: "live"; name: string; lookalike: string | null; createdAt: number }
+  | null = null;
+// Live scans whose end has already been written into the conversation.
+const recordedLiveEnrollments = new Set<string>();
+
+const FACES_FILE = path.join(VISION_SERVICE_DIR, "faces.json");
+
+// Who's enrolled and how many samples each — read straight from the file
+// the vision service saves after every change, so it works with the camera off.
+function enrolledFaces(): { name: string; samples: number }[] {
+  let entries: { name: string }[] = [];
+  try { entries = JSON.parse(fs.readFileSync(FACES_FILE, "utf8")); } catch { return []; }
+  const counts = new Map<string, number>();
+  for (const e of entries) counts.set(e.name, (counts.get(e.name) ?? 0) + 1);
+  return [...counts].map(([name, samples]) => ({ name, samples })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// Through the vision service when it's running (it holds the faces in
+// memory and would write a direct edit straight back), else in the file.
+async function forgetFace(name: string): Promise<boolean> {
+  if (isVisionEnabled()) {
+    const r = await visionFetch(`/faces/${encodeURIComponent(name)}`, { method: "DELETE" });
+    return r.ok;
+  }
+  let entries: { name: string }[] = [];
+  try { entries = JSON.parse(fs.readFileSync(FACES_FILE, "utf8")); } catch { return false; }
+  const kept = entries.filter(e => e.name.toLowerCase() !== name.toLowerCase());
+  if (kept.length === entries.length) return false;
+  fs.writeFileSync(FACES_FILE, JSON.stringify(kept));
+  return true;
+}
+
 function extractSimplifyPercent(message: string): number {
   const explicit = message.match(/by\s+(\d+(?:\.\d+)?)\s*%/i);
   if (explicit) return 100 - parseFloat(explicit[1]);
@@ -3030,6 +3173,61 @@ app.post('/api/vision/enroll', async (req, res) => {
   }
 });
 
+// API: Live face scan (started by "scan my face" in chat). The page polls
+// status — the outline's position, the current instruction and live
+// feedback ("move a little closer") — and shows the camera through stream.
+app.get('/api/vision/live/status', async (_, res) => {
+  try {
+    const r = await visionFetch("/enroll/live/status", undefined, 2000);
+    const s = r.data;
+    // Waiting on "save it anyway?" — a spoken/typed "yes" answers it too.
+    if (s.phase === "confirm" && pendingFaceConfirm?.kind !== "live") {
+      pendingFaceConfirm = { kind: "live", name: s.name, lookalike: s.conflict?.name ?? null, createdAt: Date.now() };
+    }
+    // How the scan ended goes into the conversation once, so Noah knows
+    // about it afterwards ("did it work?").
+    if (["done", "cancelled", "error"].includes(s.phase) && s.id && !recordedLiveEnrollments.has(s.id)) {
+      recordedLiveEnrollments.add(s.id);
+      if (pendingFaceConfirm?.kind === "live") pendingFaceConfirm = null;
+      conversationHistory.push(`Assistant: ${s.message}`);
+      saveHistory();
+      s.announce = true;
+    }
+    res.json(s);
+  } catch {
+    res.json({ active: false, phase: "none" });
+  }
+});
+
+app.get('/api/vision/live/stream', async (req, res) => {
+  const controller = new AbortController();
+  req.on('close', () => controller.abort());
+  try {
+    const upstream = await fetch(`${VISION_SERVICE_URL}/enroll/live/stream`, { signal: controller.signal });
+    if (!upstream.ok || !upstream.body) return res.status(upstream.status || 502).end();
+    res.setHeader('Content-Type', upstream.headers.get('content-type') ?? 'multipart/x-mixed-replace; boundary=frame');
+    res.setHeader('Cache-Control', 'no-cache');
+    Readable.fromWeb(upstream.body as any).on('error', () => res.end()).pipe(res);
+  } catch {
+    if (!res.headersSent) res.status(502).end();
+  }
+});
+
+app.post('/api/vision/live/:action', async (req, res) => {
+  if (req.params.action !== "confirm" && req.params.action !== "cancel") return res.status(404).end();
+  if (pendingFaceConfirm?.kind === "live") pendingFaceConfirm = null;
+  try {
+    const r = await visionFetch(`/enroll/live/${req.params.action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ save: req.body?.save === true, name: typeof req.body?.name === "string" ? req.body.name : null })
+    });
+    res.status(r.status).json(r.data);
+  } catch (err: any) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
 // API: Send chat prompt to the assistant
 app.post('/api/chat', async (req, res) => {
   const { message, attachedImage, openModelId, currentDocumentId, channel } = req.body as {
@@ -3191,6 +3389,164 @@ app.post('/api/chat', async (req, res) => {
     }
   }
 
+  // --- Faces: enrol, name, list, forget ---
+  // Answered before anything else reads the message: "remember this face",
+  // "forget Sarah's face" and "that's Sarah" would otherwise be taken as
+  // memory edits or plain chat.
+  //
+  // Photo enrolment ("remember this face as Noel" + an attached photo).
+  // Deliberately loose on the trigger (just "remember [this/that/him/her/
+  // them] ... face/person" somewhere nearby) — the actual name is pulled out
+  // separately by extractEnrollName, which tries several natural phrasings
+  // ("as X", "name is X", "this is X", "called X"). Confirmed live:
+  // requiring the name to immediately follow "as" missed "remember this
+  // face, name is Joshua" entirely. "Remember Sarah's face" / "add more
+  // samples of me" with a photo attached enrols from the photo too.
+  const ENROLL_FACE_TRIGGER_PATTERN = /\bremember (?:this|that|him|her|them)\b[\s\S]{0,20}\b(?:face|person)\b/i;
+  // "my face" / "me" means whoever is talking (see resolveSpeaker); on
+  // Telegram that's always the owner (the bot only answers the owner).
+  const rawLiveTarget = liveEnrollTarget(message);
+  const liveTarget = rawLiveTarget === SELF
+    ? (channel === "telegram" ? ownerName() ?? "?" : await resolveSpeaker(message))
+    : rawLiveTarget;
+  const faceEnrollName = hasAttachedImage
+    ? (ENROLL_FACE_TRIGGER_PATTERN.test(message) ? extractEnrollName(message) : null) ?? (liveTarget && !liveTarget.startsWith("?") ? liveTarget : null)
+    : null;
+  const looksLikeFaceEnrollRequest = faceEnrollName !== null;
+  console.log("LOOKS LIKE FACE ENROLL REQUEST:", looksLikeFaceEnrollRequest, "| name:", faceEnrollName, "| live:", liveTarget);
+
+  const faceReply = (reply: string, extra: Record<string, unknown> = {}) => {
+    conversationHistory.push(`User${channelTag}: ${message}`);
+    conversationHistory.push(`Assistant${channelTag}: ${reply}`);
+    saveHistory();
+    requestInFlight = false;
+    return res.json({ response: reply, hasProposedChanges: false, ...extra });
+  };
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const isOwner = (name: string) => ownerName()?.toLowerCase() === name.toLowerCase();
+
+  try {
+    // "Yes" to "save it anyway?" / "forget X's face?"
+    if (pendingFaceConfirm) {
+      const pending = pendingFaceConfirm;
+      pendingFaceConfirm = null;
+      const fresh = Date.now() - pending.createdAt <= PENDING_MEMORY_EXPIRY_MS;
+      const isYes = fresh && MEMORY_YES_PATTERN.test(message);
+      const isNo = fresh && MEMORY_NO_PATTERN.test(message);
+      if (pending.kind === "live") {
+        // "Save it as Joshua?" — yes = the lookalike; "no, it's Noel" /
+        // "save it as Noel" = that name; a plain no = don't save.
+        const named = fresh ? message.match(/\b(?:it'?s|it is|this is|that'?s|i'?m|i am|as)\s+([A-Za-z][a-z-]+)\b(?!')/i) : null;
+        const namedAs = named && !NOT_A_PERSON.test(named[1]) ? resolveKnownName(named[1]) : null;
+        const saveAs = namedAs ?? (isYes ? pending.lookalike ?? pending.name : null);
+        if (saveAs || isNo) {
+          const r = await visionFetch("/enroll/live/confirm", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ save: !!saveAs, name: saveAs }) });
+          if (r.ok) recordedLiveEnrollments.add(r.data.id);
+          return faceReply(r.ok ? r.data.message : visionError(r.data, "That face scan has already finished."), { faceScan: { ended: true } });
+        }
+      }
+      if (isNo) {
+        return faceReply(pending.kind === "forget" ? `Okay, I'll keep ${pending.name}'s face.` : "Okay — I didn't save it.");
+      }
+      if (isYes && pending.kind === "forget") {
+        const removed = await forgetFace(pending.name);
+        return faceReply(removed ? `Done — I've forgotten ${pending.name}'s face.` : `I don't have a saved face for ${pending.name} any more.`);
+      }
+      if (isYes && pending.kind === "photo") {
+        const r = await visionFetch("/enroll", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: pending.name, base64: pending.base64, mimeType: pending.mimeType, force: true }) }, 10000);
+        return faceReply(r.ok ? `Saved — that's ${plural(r.data.samples, "sample")} of ${r.data.name}'s face now.` : `Couldn't save that face: ${visionError(r.data, "unknown error")}`);
+      }
+      if (isYes && pending.kind === "recent") {
+        const r = await visionFetch("/enroll/recent", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: pending.name, force: true }) });
+        return faceReply(r.ok ? `Saved — I'll recognise ${r.data.name} from now on.` : visionError(r.data, "Couldn't save that face."));
+      }
+    }
+
+    if (FACE_LIST_PATTERN.test(message)) {
+      const faces = enrolledFaces();
+      if (faces.length === 0) {
+        return faceReply(`I don't know anyone's face yet. Say "scan my face" and I'll learn yours with the camera.`);
+      }
+      const list = faces.map(f => `${f.name} (${plural(f.samples, "sample")})`);
+      const listText = list.length === 1 ? list[0] : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+      let reply = `I know ${plural(faces.length, "face")}: ${listText}.`;
+      const thin = faces.filter(f => f.samples < 5);
+      if (thin.length > 0) {
+        const f = thin[0];
+        reply += isOwner(f.name)
+          ? ` You've only got ${plural(f.samples, "sample")} — say "scan my face" to add more and I'll recognise you more reliably.`
+          : ` ${f.name} has only ${plural(f.samples, "sample")} — "scan ${f.name}'s face" would make recognising them more reliable.`;
+      }
+      if (!isVisionEnabled()) reply += " (The camera's turned off right now, so I'm not recognising anyone.)";
+      return faceReply(reply);
+    }
+
+    const rawForget = faceToForget(message);
+    const forgetName = rawForget === SELF
+      ? (channel === "telegram" ? ownerName() ?? "?self" : await resolveSpeaker(message))
+      : rawForget;
+    if (forgetName === "?self") return faceReply("I don't recognise your face, so there's nothing of yours to forget.");
+    if (forgetName) {
+      const match = enrolledFaces().find(f => f.name.toLowerCase() === forgetName.toLowerCase());
+      if (!match) return faceReply(`I don't have a saved face for ${forgetName}.`);
+      pendingFaceConfirm = { kind: "forget", name: match.name, createdAt: Date.now() };
+      return faceReply(`Forget ${match.name}'s face? That deletes all ${plural(match.samples, "sample")} and can't be undone.`);
+    }
+
+    if (looksLikeFaceEnrollRequest) {
+      const name = faceEnrollName!;
+      const r = await visionFetch("/enroll", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, base64: attachedImage!.base64, mimeType: attachedImage!.mimeType })
+        // Face detection is CPU-bound; under contention (the scan loop
+        // mid-tick) it can run slow, and this holds requestInFlight.
+      }, 10000);
+      if (r.status === 409 && r.data?.detail?.conflict) {
+        pendingFaceConfirm = { kind: "photo", name, base64: attachedImage!.base64, mimeType: attachedImage!.mimeType, createdAt: Date.now() };
+        return faceReply(`That face looks a lot like ${r.data.detail.conflict.name}, who I already know. Save it as ${name} anyway?`);
+      }
+      if (!r.ok) return faceReply(`Couldn't learn that face: ${visionError(r.data, "unknown error")}`);
+      if (r.data.duplicate) return faceReply(`I've already got that exact photo of ${r.data.name} — try a different one.`);
+      return faceReply(`Got it — I'll remember ${r.data.name}'s face. That's ${plural(r.data.samples, "sample")} now.`);
+    }
+
+    if (liveTarget) {
+      if (liveTarget === "?self") return faceReply(`I don't recognise you yet — who am I scanning? Say something like "I'm Sarah, scan my face".`);
+      if (liveTarget === "?") return faceReply(`Whose face should I scan? Say something like "scan Sarah's face".`);
+      if (channel === "telegram") {
+        return faceReply(`I can only scan a face with the camera at the PC. From here, send me a photo and say "remember this face as ${liveTarget}".`);
+      }
+      if (!isVisionEnabled()) return faceReply("The camera's turned off — switch it on in Settings first, then ask me again.");
+      const r = await visionFetch("/enroll/live/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: liveTarget }) });
+      if (!r.ok) return faceReply(visionError(r.data, "I couldn't start the face scan."));
+      const ownFace = rawLiveTarget === SELF || isOwner(r.data.name);
+      // Naming who it's for when that was worked out (not said outright), so
+      // a wrong guess is obvious before the scan, not after.
+      const reply = rawLiveTarget === SELF && !selfIntroName(message)
+        ? `Okay, ${r.data.name} — fit your face inside the outline and follow my directions.`
+        : `Okay — fit ${ownFace ? "your" : `${r.data.name}'s`} face inside the outline and follow my directions.`;
+      return faceReply(reply, { faceScan: { started: true, name: r.data.name } });
+    }
+
+    // "That's Sarah" right after "Someone I don't recognize just showed up."
+    const lastAssistant = [...conversationHistory].reverse().find(line => line.startsWith("Assistant"));
+    const stranger = !hasAttachedImage && channel !== "telegram" && message.trim().split(/\s+/).length <= 10
+      && lastAssistant?.includes("Someone I don't recognize just showed up.") ? strangerName(message) : null;
+    if (stranger) {
+      const r = await visionFetch("/enroll/recent", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: stranger }) });
+      if (r.status === 409 && r.data?.detail?.conflict) {
+        pendingFaceConfirm = { kind: "recent", name: stranger, createdAt: Date.now() };
+        return faceReply(`Hmm, they look a lot like ${r.data.detail.conflict.name}. Save them as ${stranger} anyway?`);
+      }
+      if (!r.ok) return faceReply(`${visionError(r.data, "I couldn't save that face.")} Say "scan ${stranger}'s face" to do it with the camera.`);
+      if (r.data.samples > r.data.saved) return faceReply(`Ah, ${r.data.name} — I've added that to what I know of their face.`);
+      return faceReply(`Nice to meet you, ${r.data.name} — I'll recognise you next time.` + (r.data.saved < 3 ? ` I only got a quick look, so "scan ${r.data.name}'s face" sometime would make it stick.` : ""));
+    }
+  } catch (err: any) {
+    return faceReply(`I couldn't reach the vision service: ${err.message}. Is the camera turned on in Settings?`);
+  }
+
   conversationHistory.push(`User${channelTag}: ${message}`);
   saveHistory();
 
@@ -3215,24 +3571,6 @@ app.post('/api/chat', async (req, res) => {
     MESH_FILL_HOLES_PATTERN.test(message)
   );
   console.log("LOOKS LIKE MESH EDIT REQUEST:", looksLikeMeshEditRequest);
-
-  // "Remember this face as Noel" contains "remember," which
-  // wantsModification's own regex below would otherwise swallow, misrouting
-  // face enrollment into the self-modification (personality.txt/memory.json
-  // patch) flow — same collision, same fix pattern as looksLikeMeshEditRequest
-  // above. Gated on hasAttachedImage since enrollment is meaningless without
-  // a photo to enroll.
-  // Deliberately loose on the trigger (just "remember [this/that/him/her/
-  // them] ... face/person" somewhere nearby) — the actual name is pulled
-  // out separately by extractEnrollName, which tries several natural
-  // phrasings ("as X", "name is X", "this is X", "called X"). Confirmed
-  // live: requiring the name to immediately follow "as" missed "remember
-  // this face, name is Joshua" entirely, silently falling through to plain
-  // chat instead of enrolling anything.
-  const ENROLL_FACE_TRIGGER_PATTERN = /\bremember (?:this|that|him|her|them)\b[\s\S]{0,20}\b(?:face|person)\b/i;
-  const faceEnrollName = hasAttachedImage && ENROLL_FACE_TRIGGER_PATTERN.test(message) ? extractEnrollName(message) : null;
-  const looksLikeFaceEnrollRequest = faceEnrollName !== null;
-  console.log("LOOKS LIKE FACE ENROLL REQUEST:", looksLikeFaceEnrollRequest, "| name:", faceEnrollName);
 
   // Model comparison ("compare qwen3.5:4b and qwen3.5:9b on: write a haiku").
   // Requires BOTH the word "compare"/"vs"/"versus" AND at least 2 colon-form
@@ -3905,41 +4243,6 @@ app.post('/api/chat', async (req, res) => {
       clearTimeout(timeout);
 
       return res.json({ response: compareReplyText, comparison, hasProposedChanges: false });
-    }
-
-    // Face enrollment is its own early-return path, checked before the
-    // Fusion/pose-reference/general-vision-query attached-image branches
-    // below — "remember this face as X" is a much more specific phrasing
-    // than a plain object photo or a "reconstruct this as 3D" request, so it
-    // needs first refusal on any attached image, same "most specific wins
-    // first" ordering already used for pose-reference disambiguation.
-    if (looksLikeFaceEnrollRequest) {
-      const enrollName = faceEnrollName!;
-      let enrollReplyText: string;
-      try {
-        const enrollRes = await fetch(`${VISION_SERVICE_URL}/enroll`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: enrollName, base64: attachedImage!.base64, mimeType: attachedImage!.mimeType }),
-          // See the /api/vision/enroll proxy above — same reasoning, but
-          // more important here specifically: this fetch runs inside the
-          // /api/chat handler under the shared requestInFlight lock, so a
-          // hung vision service would block every other chat message too.
-          signal: AbortSignal.timeout(10000)
-        });
-        const enrollData = await enrollRes.json().catch(() => ({})) as { success?: boolean; detail?: string };
-        enrollReplyText = enrollRes.ok
-          ? `Got it — I'll remember ${enrollName}'s face.`
-          : `Couldn't enroll that face: ${enrollData.detail || "unknown error"}`;
-      } catch (err: any) {
-        enrollReplyText = `Couldn't reach the vision service to enroll that face: ${err.message}. Is the camera turned on in Settings?`;
-      }
-
-      conversationHistory.push(`Assistant: ${enrollReplyText}`);
-      saveHistory();
-      clearTimeout(timeout);
-
-      return res.json({ response: enrollReplyText, hasProposedChanges: false });
     }
 
     // Fusion 360 model generation is handled as its own early-return path —
