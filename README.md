@@ -1,7 +1,7 @@
 # N.O.A.H.
 
-[![Edition](https://img.shields.io/badge/edition-16GB-blue)](https://github.com/Noel-b02/N.O.A.H)
-[![8GB Edition](https://img.shields.io/badge/8GB%20edition-available-lightgrey)](https://github.com/Noel-b02/N.O.A.H/tree/8gb-edition)
+[![Edition](https://img.shields.io/badge/edition-16GB-blue)](https://github.com/Noel-b02/N.O.A.H/releases/tag/noah-16gb-edition)
+[![8GB Edition](https://img.shields.io/badge/8GB%20edition-available-lightgrey)](https://github.com/Noel-b02/N.O.A.H/releases/tag/noah-8gb-edition)
 [![Releases](https://img.shields.io/badge/releases-view-lightgrey)](https://github.com/Noel-b02/N.O.A.H/releases)
 
 **Edition: 16GB** — runs on a 16GB card, which unlocked novel-view
