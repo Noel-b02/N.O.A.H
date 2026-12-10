@@ -2,6 +2,7 @@ import express from 'express';
 import * as fs from 'fs';
 import { execFileSync, execFile, spawn, ChildProcess } from 'child_process';
 import path from 'path';
+import * as os from 'os';
 import dotenv from 'dotenv';
 import { randomUUID } from 'crypto';
 import { Readable } from 'stream';
@@ -1574,7 +1575,21 @@ const IMAGE_EDIT_TRIGGER_PATTERN = /\b((make|turn|edit|convert) (this|it)( photo
 // looksLikeImageFusionRequest's own !SHAPE_WORD_PATTERN guard. Without
 // this, "turn this into a 3d model" would get misrouted to SDXL restyling
 // instead of falling through to the actual image-to-3D pipeline.
-const IMAGE_EDIT_3D_EXCLUDE_PATTERN = /\b(3d models?|3d shapes?|cad models?|mesh|\.stl|\.glb|printable)\b/i;
+// A picture from Noah's own camera: "take a picture", "send me a photo of the
+// room", "show me the camera". An action, so it needs these words AND the 4B's
+// CAMERA label ("send me a picture of a cat" is IMAGE or SEARCH, not this).
+const SNAPSHOT_TRIGGER_PATTERN = /\b((take|snap|grab|get|send( me)?|show me) (me )?(a |another |one more )?(quick |new )?(picture|photo|pic|snapshot|snap|selfie)\b|(picture|photo|pic|snapshot) (from|through|with|on|of) (the |your |my )?(camera|webcam)|show me (the |your )?(camera|webcam|room)\b|show me what (you|the camera|the webcam) (can )?sees?)/i;
+// Wording that can only mean Noah's own camera ("take a picture", "a photo of
+// the room", "a picture from the webcam"). The 4B sometimes files these under
+// IMAGE, so with this wording IMAGE counts as well.
+const CAMERA_PICTURE_EXPLICIT_PATTERN = /^\s*((please|can you|could you|will you|noah),?\s+)*(take|snap) (me )?(a |another )?(quick )?(picture|photo|pic|snapshot|selfie)( of (me|us|the room|this room|my desk))?( (please|now|for me))?[.!?]*\s*$|\b(picture|photo|pic|snapshot)\b.{0,20}\b(camera|webcam|the room|this room|my desk)\b/i;
+// CAMERA questions about faces keep the quick face-recognition answer; any
+// other CAMERA question ("what am I holding?") gets a picture looked at.
+const CAMERA_WHO_PATTERN = /\b(who|whom|whose|recogni[sz]e|anyone|anybody|someone|somebody|see me|spot me)\b/i;
+// Only used when the 4B can't be asked.
+const CAMERA_LOOK_PATTERN = /\b(what am i (holding|wearing|doing)|how do i look|(have a |take a )?look at (me|this|my)|describe what you see|what (do|can) you see)\b/i;
+
+const IMAGE_EDIT_3D_EXCLUDE_PATTERN =/\b(3d models?|3d shapes?|cad models?|mesh|\.stl|\.glb|printable)\b/i;
 
 // The reply text / registry subject — a short human-readable label, e.g.
 // "a watercolor painting" or "darker and moodier". Handles both the
@@ -2543,6 +2558,92 @@ function editImage(inputPath: string, prompt: string, outputPath: string): Promi
   });
 }
 
+// --- Camera snapshots ---
+// Taken only when asked, and only while the camera is switched on in
+// Settings. They go in the generated-image registry so the chat shows them
+// with SAVE/DISCARD and Telegram sends them back as a photo, but an unsaved
+// one is deleted after an hour instead of riding the MAX_UNSAVED_IMAGES
+// rotation — pictures of the room shouldn't pile up on disk.
+const CAMERA_SNAPSHOT_PREFIX = "camera-";
+const CAMERA_SNAPSHOT_KEEP_MS = 60 * 60 * 1000;
+
+function pruneCameraSnapshots(): void {
+  const entries = loadImagesIndex();
+  const cutoff = Date.now() - CAMERA_SNAPSHOT_KEEP_MS;
+  const stale = entries.filter(e => !e.saved && e.filename.startsWith(CAMERA_SNAPSHOT_PREFIX) && Date.parse(e.createdAt) < cutoff);
+  if (stale.length === 0) return;
+  for (const e of stale) fs.rm(path.join(IMAGES_DIR, e.filename), { force: true }, () => {});
+  const staleIds = new Set(stale.map(e => e.id));
+  saveImagesIndex(entries.filter(e => !staleIds.has(e.id)));
+}
+pruneCameraSnapshots();
+setInterval(pruneCameraSnapshots, 10 * 60 * 1000).unref();
+
+type CameraShot =
+  | { ok: true; entry: GeneratedImageEntry; base64: string; identity: string | null }
+  | { ok: false; reply: string };
+
+async function takeCameraSnapshot(): Promise<CameraShot> {
+  if (!isVisionEnabled()) {
+    return { ok: false, reply: "The camera's switched off at the moment. Turn it on in Settings, or ask me to, and I'll take a look." };
+  }
+  let res: Awaited<ReturnType<typeof fetch>>;
+  try {
+    res = await fetch(`${VISION_SERVICE_URL}/snapshot`, { signal: AbortSignal.timeout(20000) });
+  } catch {
+    return { ok: false, reply: "I can't reach my camera service right now, so I can't take a picture." };
+  }
+  if (res.status === 409) return { ok: false, reply: "The camera's busy with a face scan. Ask me again once that's finished." };
+  if (!res.ok) return { ok: false, reply: "I couldn't get a picture from the camera. Another app might be using it." };
+
+  const buffer = Buffer.from(await res.arrayBuffer());
+  pruneCameraSnapshots();
+  const filename = `${CAMERA_SNAPSHOT_PREFIX}${Date.now()}.jpg`;
+  fs.mkdirSync(IMAGES_DIR, { recursive: true });
+  fs.writeFileSync(path.join(IMAGES_DIR, filename), buffer);
+  const stamp = new Date().toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const entry = registerGeneratedImage(`camera snapshot ${stamp}`, filename);
+
+  let identity: string | null = null;
+  try {
+    const status = await visionFetch("/status", undefined, 1500);
+    if (status.ok) identity = status.data?.identity ?? null;
+  } catch {
+    // just no name to mention
+  }
+  return { ok: true, entry, base64: buffer.toString("base64"), identity };
+}
+
+// Said out loud on the PC before a picture is taken for Telegram, so anyone
+// in the room knows the camera is being used from somewhere else. Falls
+// back to a Windows chime when the speech service can't talk (e.g. it's
+// stopped during a GPU-heavy job).
+async function announceOnPc(text: string): Promise<void> {
+  const play = (script: string) => new Promise<void>(resolve => {
+    execFile("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { timeout: 20000, windowsHide: true }, () => resolve());
+  });
+  try {
+    const speech = await fetch(`${SPEECH_SERVICE_URL}/speak`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text,
+        ...(noahSettings.voice ? { voice: noahSettings.voice } : {}),
+        ...(typeof noahSettings.speed === "number" ? { speed: noahSettings.speed } : {})
+      }),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!speech.ok) throw new Error(`speech service returned ${speech.status}`);
+    const file = path.join(os.tmpdir(), `noah-announce-${Date.now()}.wav`);
+    fs.writeFileSync(file, Buffer.from(await speech.arrayBuffer()));
+    await play(`(New-Object Media.SoundPlayer '${file.replace(/'/g, "''")}').PlaySync()`);
+    fs.rm(file, { force: true }, () => {});
+  } catch (err: any) {
+    console.log(`[camera] Spoken announcement failed (${err.message}) — playing a chime instead`);
+    await play("[System.Media.SystemSounds]::Exclamation.Play(); Start-Sleep -Milliseconds 800");
+  }
+}
+
 // Resolves "the model"/"it" in a mesh-edit request to a real registry
 // entry. Prefers whichever model the frontend says is currently open in
 // the preview panel (openModelId) — the most reliable signal, since it's
@@ -3092,13 +3193,15 @@ app.post('/api/images/:id/save', (req, res) => {
   if (!entry) return res.status(404).json({ success: false, error: "Image not found — it may already have been pruned or discarded." });
 
   const baseSlug = slugify(entry.subject);
-  let newFilename = `${baseSlug}.png`;
+  // Camera snapshots are .jpg, generated images .png — keep whichever it is.
+  const ext = path.extname(entry.filename) || ".png";
+  let newFilename = `${baseSlug}${ext}`;
   let suffix = 2;
   while (
     entries.some(e => e.id !== entry.id && e.filename === newFilename) ||
     (newFilename !== entry.filename && fs.existsSync(path.join(IMAGES_DIR, newFilename)))
   ) {
-    newFilename = `${baseSlug}-${suffix}.png`;
+    newFilename = `${baseSlug}-${suffix}${ext}`;
     suffix++;
   }
 
@@ -4005,6 +4108,19 @@ app.post('/api/chat', async (req, res) => {
   const looksLikeImageEditRequest = hasAttachedImage && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !IMAGE_EDIT_3D_EXCLUDE_PATTERN.test(message) && intentAllows(["IMAGE"], IMAGE_EDIT_TRIGGER_PATTERN.test(message));
   console.log("LOOKS LIKE IMAGE EDIT REQUEST:", looksLikeImageEditRequest);
 
+  // Camera pictures, only ever when asked. "Take a picture" returns the
+  // picture; any other CAMERA question that isn't about faces ("what am I
+  // holding?", "is the window open?") is answered by the 9B looking at one.
+  // "Who's there?" keeps the quick face-recognition answer further down.
+  const wantsCameraSnapshot = !hasAttachedImage && !looksLikeFaceEnrollRequest && (
+    intentAllows(["CAMERA"], SNAPSHOT_TRIGGER_PATTERN.test(message)) ||
+    (intent === "IMAGE" && CAMERA_PICTURE_EXPLICIT_PATTERN.test(message))
+  );
+  const wantsCameraLook = !hasAttachedImage && !looksLikeFaceEnrollRequest && !wantsCameraSnapshot && (intent
+    ? intent === "CAMERA" && !CAMERA_WHO_PATTERN.test(message)
+    : CAMERA_LOOK_PATTERN.test(message));
+  console.log("WANTS CAMERA SNAPSHOT:", wantsCameraSnapshot, "| CAMERA LOOK:", wantsCameraLook);
+
   // Model comparison ("compare qwen3.5:4b and qwen3.5:9b on: write a haiku").
   // Requires BOTH the word "compare"/"vs"/"versus" AND at least 2 colon-form
   // Ollama model identifiers (e.g. "qwen3.5:9b") — that combination is
@@ -4146,7 +4262,7 @@ app.post('/api/chat', async (req, res) => {
   // status or weather question is something new), and only if the 4B says
   // it carries on from the recall question. A new subject drops the old
   // conversation, same as sticky search results below.
-  const couldBeStickyRecallFollowup = !wantsModification && !isRecallQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickyRecallTurnsRemaining > 0;
+  const couldBeStickyRecallFollowup = !wantsModification && !isRecallQuery && !wantsCameraSnapshot && !wantsCameraLook && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickyRecallTurnsRemaining > 0;
   const isStickyRecallFollowup = couldBeStickyRecallFollowup && (!intent || ((intent === "CHAT" || intent === "BIG") && await isRelatedToLastRecall(message)));
   if (intent && stickyRecallTurnsRemaining > 0 && !isRecallQuery && !isStickyRecallFollowup) {
     stickyRecallContext = "";
@@ -4169,7 +4285,7 @@ app.post('/api/chat', async (req, res) => {
   // "who do you see in the camera?" all missed the narrower original and
   // went to plain chat, where the model said it had no camera access.
   const VISION_STATUS_TRIGGER_PATTERN = /\b(who('?s| is| was) (there|here|around|present|watching)|who (just )?(showed up|showing up|walked in|appeared|arrived)|who did you see|who (do|can|could) you (see|spot)|(do|can|could) you (see|spot|recogni[sz]e) (me|anyone|anybody|someone|somebody|him|her|them|us|my face|who)|(don'?t|can'?t|cannot) see me|is (anyone|someone|anybody|somebody) (there|here|on (the )?camera)|who'?s (in|on) (the |my )?(room|frame|view|camera|webcam|screen)|who'?s in front of (the |my )?(camera|webcam|computer|pc|desk|screen)|what (do|can) you see (on|through|in|with) (the |my |your )?(camera|webcam)|what('?s| is| does) (the |my |your )?(camera|webcam) (see|seeing|showing))\b/i;
-  const looksLikeVisionStatusQuery = !hasAttachedImage && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && intentSays("CAMERA", VISION_STATUS_TRIGGER_PATTERN.test(message));
+  const looksLikeVisionStatusQuery = !hasAttachedImage && !wantsCameraSnapshot && !wantsCameraLook && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && intentSays("CAMERA", VISION_STATUS_TRIGGER_PATTERN.test(message));
 
   // "What's my GPU" / "how much VRAM do I have" is a factual question about
   // the user's own machine, not about Noah's own operational health —
@@ -4219,7 +4335,7 @@ app.post('/api/chat', async (req, res) => {
   // FUSION_TRIGGER_PATTERN is tested directly (not via
   // looksLikeFusionRequest, which isn't computed yet) for the same
   // TDZ-ordering reason it's now a top-level const.
-  const couldBeStickySearchFollowup = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !looksLikeWeatherQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickySearchTurnsRemaining > 0;
+  const couldBeStickySearchFollowup = !wantsModification && !isRecallQuery && !wantsCameraSnapshot && !wantsCameraLook && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !looksLikeWeatherQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickySearchTurnsRemaining > 0;
   // Only actually a follow-up if it's about what was searched. A new
   // subject drops the old results altogether, so it (and later messages)
   // get normal handling — including a fresh search if needed.
@@ -5212,6 +5328,56 @@ Now generate code for this request: "${message}"`;
           modelId: updatedModel.id,
           modelUrl: `/generated-models/${updatedModel.filename}`,
           modelSubject: updatedModel.subject
+        } : {})
+      });
+    }
+
+    // A picture from Noah's camera (see wantsCameraSnapshot / wantsCameraLook).
+    if (wantsCameraSnapshot || wantsCameraLook) {
+      // From Telegram the person asking isn't in the room — say so out loud
+      // first, so anyone who is knows the camera's being used.
+      if (channel === "telegram" && isVisionEnabled()) {
+        const owner = ownerName();
+        await announceOnPc(owner ? `Taking a picture with the camera for ${owner}'s phone.` : "Taking a picture with the camera for Telegram.");
+      }
+      const shot = await takeCameraSnapshot();
+      let cameraReply: string;
+      if (!shot.ok) {
+        cameraReply = shot.reply;
+      } else if (wantsCameraSnapshot) {
+        cameraReply = shot.identity === null
+          ? "Here's the camera view right now."
+          : shot.identity === "unknown"
+            ? "Here's the camera view right now. There's someone there I don't recognise."
+            : `Here's the camera view right now. I can see ${shot.identity}.`;
+      } else {
+        // Face recognition is better at names than the 9B is; nobody being
+        // recognised isn't proof nobody's there, so that case says nothing.
+        const faceFact = shot.identity === null
+          ? ""
+          : shot.identity === "unknown"
+            ? " Face recognition sees someone it doesn't recognise."
+            : ` Face recognition says the person in view is ${shot.identity}.`;
+        const lookPrompt = `${personality}\n\nYou just took this picture with your own camera, a moment ago, to answer the user — you can see it directly.${faceFact} Answer the user's question from what is actually visible in the picture, briefly and conversationally, as if you're looking at the room yourself. If the picture doesn't show the answer, say so. Never claim you can't see images.\n\nUser: ${message}`;
+        try {
+          // CODE_MODEL: noah:4b is text-only; qwen3.5:9b can see images.
+          cameraReply = await callOllama(lookPrompt, 500, false, [shot.base64], CODE_MODEL);
+        } catch (err: any) {
+          cameraReply = `I took a picture but had trouble looking at it: ${err.message}`;
+        }
+      }
+
+      conversationHistory.push(`Assistant${channelTag}: ${cameraReply}`);
+      saveHistory();
+      clearTimeout(timeout);
+
+      return res.json({
+        response: cameraReply,
+        hasProposedChanges: false,
+        ...(shot.ok ? {
+          imageId: shot.entry.id,
+          generatedImageUrl: `/generated-images/${shot.entry.filename}`,
+          imageSubject: shot.entry.subject
         } : {})
       });
     }

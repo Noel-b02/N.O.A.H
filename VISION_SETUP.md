@@ -8,9 +8,10 @@ Unlike the speech service, **this is off by default** (`VISION_SERVICE_AUTOSTART
 
 What it actually does when enabled:
 - Every couple of seconds (`VISION_SCAN_INTERVAL_SECONDS`, default 2), it opens the camera, grabs one frame, and immediately releases it — the camera isn't held open continuously, so the hardware "in use" light only flickers briefly per check rather than staying lit the whole time.
-- Frames are processed locally and never saved to disk or sent anywhere — only a 512-number face embedding is stored (in `vision/faces.json`), for whoever you explicitly enroll.
+- Scan frames are processed locally and never saved to disk or sent anywhere — only a 512-number face embedding is stored (in `vision/faces.json`), for whoever you explicitly enroll.
+- **Pictures, only when asked.** "Take a picture", "show me the room", or a question about what's in view ("what am I holding?", "is the window open?") makes Noah take one photo and show it in the chat; for a question, `qwen3.5:9b` looks at it to answer. It's saved under `public/generated-images/` so the chat can show it, and deleted after an hour unless you press SAVE. Asked over Telegram, the photo is sent to your phone — and Noah first says out loud on the PC that he's taking a picture for your phone (or plays a chime if the speech service is busy), so anyone in the room knows. Snapshots only work while the camera is switched on.
 - Identity isn't decided from a single frame — a match in any one of the last `VISION_RECOGNITION_WINDOW` ticks (default 5) counts, so one bad-angle frame doesn't erase an otherwise-solid recognition (confirmed live: without this, the same enrolled person could flicker between their name and "unknown" tick to tick). Enrolling several photos of the same person (different angles/lighting) helps this further — see "Enrolling a face" below.
-- It only speaks up when someone's presence *changes* (nobody → somebody), and won't repeat itself for the same person within `VISION_REANNOUNCE_COOLDOWN_SECONDS` (default 300s / 5 minutes).
+- It only speaks up when someone's presence *changes* (nobody → somebody), and won't repeat itself for the same person within `VISION_REANNOUNCE_COOLDOWN_SECONDS` (default 300s / 5 minutes). A stranger is only announced once they've stayed unrecognised for `VISION_UNKNOWN_CONFIRM_SECONDS` (default 8s), since someone you know usually reads as "unknown" for a frame or two while walking in.
 
 To enable it, set in `.env`:
 

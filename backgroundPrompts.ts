@@ -143,7 +143,7 @@ export function intentPrompt(opts: { message: string; tools: string; previousRep
   return `You sort messages for Noah, a voice assistant running on the user's PC. Noah has a camera with face recognition, a weather forecast, web search, a log of past conversations, image generation, 3D modelling in Fusion 360, and the tools listed below.
 
 Pick the ONE label that fits the message best:
-CAMERA - who or what Noah's camera sees right now, or whether it recognises them ("who do you see?", "can you see me?", "is anyone there?", "do you recognise who's here?")
+CAMERA - who or what Noah's camera sees right now, or whether it recognises them ("who do you see?", "can you see me?", "is anyone there?", "do you recognise who's here?"). Taking a picture with it is CAMERA too ("take a picture", "what am I holding?")
 FACES - Noah's list of known faces: who it knows, learning, remembering or scanning a person's face for recognition ("scan my face", "remember Sarah's face"), naming a person who just appeared, forgetting a face
 WEATHER - weather, temperature or forecast, anywhere
 NEWS - today's headlines or what's in the news generally
@@ -152,7 +152,7 @@ RECALL - what was said in earlier conversations with Noah ("what did we talk abo
 STATUS - whether Noah's own services are working ("is everything up?", "why is core integrity low?")
 HARDWARE - the user's PC hardware: GPU, graphics card, VRAM
 MODELS - which AI models the user's PC can run, or recommending one
-IMAGE - create, draw or edit a picture
+IMAGE - create, draw or edit a picture (not a photo from Noah's camera)
 3D - 3D models, Fusion 360, meshes, changing a 3D model, 3D printing, 3D scanning
 SETTINGS - change Noah's own settings: voice, speaking speed, microphone, speaker, camera on or off
 MEMORY - asks Noah to remember a fact about the user, or to change his name, personality or instructions (not faces)
