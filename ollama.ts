@@ -12,6 +12,21 @@
 
 const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://localhost:11434/api/generate";
 
+// Noah's own chat/code models stay loaded for 30 min after each use instead
+// of Ollama's default 5: reloading one costs ~7-9s (measured), which landed
+// on the first message after every short break. Other models (benchmarks,
+// comparisons) keep the default so they don't sit in VRAM. server.ts
+// registers its models via setResidentModels.
+const residentModels = new Set<string>();
+export const RESIDENT_KEEP_ALIVE = process.env.NOAH_KEEP_ALIVE ?? "30m";
+export function setResidentModels(models: string[]): void {
+  residentModels.clear();
+  for (const m of models) residentModels.add(m);
+}
+export function keepAliveFor(model: string): { keep_alive?: string } {
+  return residentModels.has(model) ? { keep_alive: RESIDENT_KEEP_ALIVE } : {};
+}
+
 export async function callOllamaModel(prompt: string, numPredict: number, model: string, timeoutMs = 60000, temperature = 0.3): Promise<string> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -30,6 +45,7 @@ export async function callOllamaModel(prompt: string, numPredict: number, model:
         // out mid-thought — matching the nested callOllama() in /api/chat,
         // which passes this explicitly for the same reason.
         think: false,
+        ...keepAliveFor(model),
         options: { num_predict: numPredict, num_ctx: 16384, temperature }
       })
     });

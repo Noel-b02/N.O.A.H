@@ -1898,11 +1898,64 @@
       return options[Math.floor(Math.random() * options.length)];
     }
 
+    // Reads a streamed /api/chat reply (NDJSON: delta / reset / done lines,
+    // see the server's streamWrite). Text shows up in a live assistant bubble
+    // and is spoken sentence by sentence as it arrives; a "reset" means the
+    // server is replacing it (a web search or file tool is being used), so
+    // the bubble and speech are dropped and the loading line comes back.
+    // Resolves with the "done" payload — the same body a plain JSON reply has.
+    async function readReplyStream(response, ui) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = '';
+      let renderQueued = false;
+      const render = () => {
+        renderQueued = false;
+        if (ui.live) setMessageText(ui.live.id, ui.live.text);
+      };
+
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        pending += decoder.decode(value, { stream: true });
+        let newline;
+        while ((newline = pending.indexOf('\n')) !== -1) {
+          const line = pending.slice(0, newline).trim();
+          pending = pending.slice(newline + 1);
+          if (!line) continue;
+          const event = JSON.parse(line);
+
+          if (event.type === 'delta') {
+            if (!ui.live) {
+              removeMessage(ui.loadingId);
+              ui.live = { id: appendMessage('assistant', ''), text: '', speech: createSpeechStream() };
+            }
+            ui.live.text += event.text;
+            ui.live.speech?.push(event.text);
+            if (!renderQueued) { renderQueued = true; requestAnimationFrame(render); }
+          } else if (event.type === 'reset') {
+            if (ui.live) {
+              ui.live.speech?.cancel();
+              removeMessage(ui.live.id);
+              ui.live = null;
+            }
+            removeMessage(ui.loadingId);
+            ui.loadingId = appendMessage('system', event.status || 'Working on it...');
+          } else if (event.type === 'done') {
+            const { type, ...data } = event;
+            return data;
+          }
+        }
+      }
+      throw new Error('Reply stream ended without a final message');
+    }
+
     async function sendMessage(message, attachedImage = null) {
       appendMessage('user', attachedImage ? `${message} 📷 ${attachedImage.fileName}` : message);
 
       setCoreState('thinking');
-      const loadingId = appendMessage('system', pickLoadingMessage(message));
+      // live = the streamed reply's bubble/text/speech, once text arrives.
+      const ui = { loadingId: appendMessage('system', pickLoadingMessage(message)), live: null };
 
       try {
         const response = await fetch('/api/chat', {
@@ -1910,16 +1963,22 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             message,
+            stream: true,
             ...(attachedImage ? { attachedImage: { base64: attachedImage.base64, mimeType: attachedImage.mimeType } } : {}),
             ...(currentModelId ? { openModelId: currentModelId } : {}),
             ...(currentDocumentId ? { currentDocumentId } : {})
           })
         });
-        const data = await response.json();
+        // Only the normal chat reply streams; everything else (images,
+        // settings, errors...) still comes back as one JSON body.
+        const isStream = (response.headers.get('content-type') || '').includes('ndjson');
+        const data = isStream ? await readReplyStream(response, ui) : await response.json();
+        const live = ui.live;
 
-        removeMessage(loadingId);
+        removeMessage(ui.loadingId);
 
         if (data.error) {
+          if (live) live.speech?.cancel();
           appendMessage('system', `CRITICAL REJECT ERROR: ${data.error}`);
           setCoreState('idle');
           return;
@@ -1935,7 +1994,21 @@
         // covers this reply. Anything that couldn't be applied is reported.
         const settingsProblems = data.clientSettings ? await applySettingsFromChat(data.clientSettings) : [];
 
-        if (data.response) {
+        if (live) {
+          // The final text is the authoritative one: it can add a line after
+          // the streamed answer ("want me to remember that...?") or tidy it.
+          // Speak only what's new; if it was rewritten rather than extended,
+          // just finish what was already queued.
+          const finalText = (data.response || '').trim();
+          const streamed = live.text.trim();
+          if (finalText) setMessageText(live.id, finalText);
+          else removeMessage(live.id);
+          if (live.speech) {
+            if (finalText.startsWith(streamed)) live.speech.push(finalText.slice(streamed.length));
+            live.speech.finish();
+          }
+          settingsProblems.forEach(p => appendMessage('system', p));
+        } else if (data.response) {
           const model = data.modelId ? { id: data.modelId, url: data.modelUrl, subject: data.modelSubject } : null;
           appendMessage('assistant', data.response, model, data.comparison || null);
           settingsProblems.forEach(p => appendMessage('system', p));
@@ -1952,7 +2025,9 @@
           setCoreState('idle');
         }
       } catch (err) {
-        removeMessage(loadingId);
+        removeMessage(ui.loadingId);
+        // A reply cut off mid-stream keeps what arrived, but stops speaking.
+        ui.live?.speech?.cancel();
         setCoreState('idle');
         appendMessage('system', 'COMMUNICATIONS FAILURE: Matrix stream dropped by local host.');
       }
@@ -2238,6 +2313,87 @@
       if (myToken === speechQueueToken) stopBargeInListening();
     }
 
+    // speakReply for a reply that's still being written: push() text as it
+    // streams in, and each sentence is sent to TTS as soon as it's complete,
+    // so Noah starts talking after the first sentence instead of the whole
+    // answer. finish() speaks whatever's left; cancel() stops it. Uses the
+    // same token as speakReply, so muting, barge-in, the mic button or a
+    // newer reply all stop it the same way. Returns null when voice is off.
+    function createSpeechStream() {
+      if (!voiceOutputEnabled) return null;
+      const myToken = ++speechQueueToken;
+      const MIN_CHUNK_LENGTH = 12;   // same as splitIntoSentences
+      let buffer = '';               // streamed text not yet cut into a sentence
+      const sentences = [];          // complete sentences waiting for TTS
+      let nextAudio = null;          // TTS request for the next sentence, started early
+      let finished = false;
+      let running = false;
+      let hadFailure = false;
+      let wake = null;
+      const isCurrent = () => myToken === speechQueueToken;
+
+      function queueSentence(text) {
+        if (!text || !isCurrent()) return;
+        sentences.push(text);
+        // Fetch ahead while the previous sentence is still playing.
+        if (running && !nextAudio) nextAudio = fetchSpeechAudioUrl(sentences.shift());
+        if (wake) { wake(); wake = null; }
+        if (!running) { running = true; startBargeInListening(); play(); }
+      }
+
+      async function play() {
+        for (;;) {
+          if (!isCurrent()) return;
+          if (!nextAudio) {
+            if (sentences.length === 0) {
+              if (finished) break;
+              await new Promise(resolve => { wake = resolve; });
+              continue;
+            }
+            nextAudio = fetchSpeechAudioUrl(sentences.shift());
+          }
+          const audioUrl = await nextAudio;
+          nextAudio = sentences.length > 0 ? fetchSpeechAudioUrl(sentences.shift()) : null;
+          if (!isCurrent()) { if (audioUrl) URL.revokeObjectURL(audioUrl); return; }
+          if (audioUrl) await playAudioUrl(audioUrl);
+          else hadFailure = true;
+        }
+        if (hadFailure) appendMessage('system', 'VOICE SYNTHESIS FAILED FOR PART OF THIS RESPONSE.');
+        if (isCurrent()) stopBargeInListening();
+      }
+
+      return {
+        push(text) {
+          if (!text || finished) return;
+          buffer += text;
+          // A sentence ends at . ! ? followed by whitespace, or a line break
+          // (list items). Only cut where whitespace has already arrived —
+          // the end of the buffer might still become "3.14" or "e.g.".
+          const boundary = /[.!?]+(?=\s)|\n/g;
+          let cut = 0;
+          let match;
+          while ((match = boundary.exec(buffer)) !== null) {
+            const end = match.index + match[0].length;
+            const chunk = buffer.slice(cut, end).trim();
+            if (chunk.length >= MIN_CHUNK_LENGTH) { queueSentence(chunk); cut = end; }
+          }
+          buffer = buffer.slice(cut);
+        },
+        finish() {
+          if (finished) return;
+          const rest = buffer.trim();
+          buffer = '';
+          if (rest) queueSentence(rest);
+          finished = true;
+          if (wake) { wake(); wake = null; }
+        },
+        cancel() {
+          finished = true;
+          if (isCurrent()) interruptSpeech();
+        }
+      };
+    }
+
     // --- Voice input (STT) ---
     // Click the mic button to start recording, click again to stop.
     let mediaRecorder = null;
@@ -2441,7 +2597,7 @@
         div.innerHTML = `
           <div class="absolute top-0 left-0 w-2 h-2 border-t border-l border-cyan-400"></div>
           <p class="text-[9px] font-mono tracking-widest text-cyan-400 font-extrabold mb-2">NOAH CORE OUTPUT</p>
-          <p class="text-sm text-slate-300 leading-relaxed">${linkify(text).replace(/\n/g, '<br>')}</p>
+          <p class="msg-text text-sm text-slate-300 leading-relaxed">${linkify(text).replace(/\n/g, '<br>')}</p>
           ${model ? `<button class="view-model-btn mt-3 text-[9px] font-mono tracking-widest text-cyan-400 border border-cyan-500/30 px-3 py-1.5 rounded hover:bg-cyan-500/10 uppercase transition duration-300">VIEW MODEL: ${escapeHtml(model.subject)}</button>` : ''}
           ${comparison ? `<div class="mt-3">${renderComparisonGrid(comparison)}</div>` : ''}
         `;
@@ -2462,6 +2618,15 @@
 
       chatMessages.scrollTop = chatMessages.scrollHeight;
       return msgId;
+    }
+
+    // Replaces an assistant message's text in place (used while a reply
+    // streams in, and to swap in the final text once it's done).
+    function setMessageText(id, text) {
+      const el = document.getElementById(id)?.querySelector('.msg-text');
+      if (!el) return;
+      el.innerHTML = linkify(text).replace(/\n/g, '<br>');
+      chatMessages.scrollTop = chatMessages.scrollHeight;
     }
 
     function removeMessage(id) {
