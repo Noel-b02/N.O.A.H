@@ -7,7 +7,7 @@ import { randomUUID } from 'crypto';
 import { startTelegramBot } from './telegram';
 import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSummary, callMcpTool, hasMcpTools } from './mcp';
 import { webSearch, WebSearchResult } from './search';
-import { callOllamaModel } from './ollama';
+import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 
@@ -44,6 +44,7 @@ function pickChatModel(): string {
 }
 const CHAT_MODEL = pickChatModel();
 const CODE_MODEL = process.env.OLLAMA_CODE_MODEL ?? "qwen3.5:9b";
+setResidentModels([CHAT_MODEL, CODE_MODEL]);
 // Only needed for document Q&A (see extractDocumentText/chunkText below) —
 // chat itself works fine without this model ever being pulled.
 const EMBEDDING_MODEL = process.env.OLLAMA_EMBEDDING_MODEL ?? "nomic-embed-text";
@@ -691,11 +692,13 @@ const setupGit = () => {
 };
 setupGit();
 
-// Warm the models so by the time the real request comes in, the model is already loaded and ready to respond quickly
+// Warm the models so by the time the real request comes in, the model is already loaded and ready to respond quickly.
+// num_ctx must match the real calls (16384): a model loaded with a different
+// context size gets reloaded on the first real request, wasting the warm-up.
 fetch(OLLAMA_URL, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ model: CHAT_MODEL, prompt: "hi", stream: false, options: { num_predict: 1 } })
+  body: JSON.stringify({ model: CHAT_MODEL, prompt: "hi", stream: false, think: false, ...keepAliveFor(CHAT_MODEL), options: { num_predict: 1, num_ctx: 16384 } })
 }).catch(() => {});
 
 // --- Speech service (Whisper + Kokoro) auto-start ---
@@ -3586,6 +3589,34 @@ app.post('/api/chat', async (req, res) => {
   // match this file's existing string[]-based history/archive format rather
   // than restructuring it.
   const channelTag = channel === "telegram" ? " (Telegram)" : "";
+
+  // Streamed replies (web UI only — it sends stream: true; Telegram doesn't).
+  // The body becomes NDJSON lines: {"type":"delta","text":...} while the
+  // model writes, {"type":"reset","status":...} when what was shown is being
+  // replaced (a search or tool call happens and a follow-up answer comes),
+  // then {"type":"done", ...the usual JSON body}. Nothing switches to NDJSON
+  // until the first line is written, so every path that never streams
+  // (early returns, errors before the model runs) still answers with plain
+  // JSON — the client checks the content type. Once streaming has started,
+  // res.json is redirected into that final "done" line, so all the existing
+  // res.json(...) calls below keep working untouched.
+  const wantsStream = req.body?.stream === true && channel !== "telegram";
+  let streamStarted = false;
+  function streamWrite(event: Record<string, unknown>): void {
+    if (!streamStarted) {
+      streamStarted = true;
+      res.status(200);
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache");
+      res.flushHeaders();
+      res.json = ((body: Record<string, unknown>) => {
+        res.end(JSON.stringify({ ...body, type: "done" }) + "\n");
+        return res;
+      }) as typeof res.json;
+    }
+    if (!res.writableEnded) res.write(JSON.stringify(event) + "\n");
+  }
+
   const hasAttachedImage = !!attachedImage?.base64;
   // False both when nothing is attached and when the id is stale (e.g. the
   // server restarted since the frontend last uploaded a document) — either
@@ -4246,6 +4277,7 @@ app.post('/api/chat', async (req, res) => {
           prompt,
           stream: false,
           think,
+          ...keepAliveFor(model),
           // Ollama's vision models take images as a flat array of raw
           // base64 strings (no data: URI prefix) alongside the prompt.
           ...(images && images.length > 0 ? { images } : {}),
@@ -4264,6 +4296,75 @@ app.post('/api/chat', async (req, res) => {
       if (!res.ok) throw new Error(`Ollama connection failed: HTTP ${res.status} ${await res.text().catch(() => "")}`.trim());
       const data = await res.json() as { response: string };
       return data.response;
+    }
+
+    // Same call as callOllama, but streamed: when the web UI asked for a
+    // streamed reply (and this isn't a modification turn, whose raw JSON /
+    // [UPDATE:] output must never be shown), text is sent to it as the model
+    // writes, so it can appear and be spoken sentence by sentence instead of
+    // after the whole answer (measured: 4-6s for a few hundred tokens). A
+    // reply can be a [SEARCH: ...] or [MCP_TOOL: ...] tag instead of an
+    // answer, so anything from a "[" that could still turn into one of those
+    // is held back, and once one is seen nothing more is sent — the turn then
+    // continues exactly as before, with the follow-up call streamed instead.
+    // Returns the full text either way, so everything after it is unchanged.
+    const canStream = wantsStream && !wantsModification;
+    async function callOllamaStreamed(prompt: string, numPredict: number, think: boolean): Promise<string> {
+      if (!canStream) return callOllama(prompt, numPredict, think);
+      const ollamaRes = await fetch(OLLAMA_URL, {
+        method: "POST",
+        signal: controller.signal,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: selectedModel,
+          prompt,
+          stream: true,
+          think,
+          ...keepAliveFor(selectedModel),
+          options: { num_predict: numPredict, num_ctx: 16384, temperature: 0.3 }
+        })
+      });
+      if (!ollamaRes.ok || !ollamaRes.body) throw new Error(`Ollama connection failed: HTTP ${ollamaRes.status} ${await ollamaRes.text().catch(() => "")}`.trim());
+
+      let full = "";
+      let sentUpTo = 0;
+      let sawTag = false;
+      const send = () => {
+        if (sawTag) return;
+        let safeEnd = full.length;
+        for (let i = full.indexOf("[", sentUpTo); i !== -1; i = full.indexOf("[", i + 1)) {
+          const rest = full.slice(i).toUpperCase();
+          if (/^\[(SEARCH|MCP_TOOL):/.test(rest)) { sawTag = true; safeEnd = i; break; }
+          if ("[SEARCH:".startsWith(rest) || "[MCP_TOOL:".startsWith(rest)) { safeEnd = i; break; }
+        }
+        if (safeEnd > sentUpTo) {
+          streamWrite({ type: "delta", text: full.slice(sentUpTo, safeEnd) });
+          sentUpTo = safeEnd;
+        }
+      };
+
+      const reader = ollamaRes.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        pending += decoder.decode(value, { stream: true });
+        let newline: number;
+        while ((newline = pending.indexOf("\n")) !== -1) {
+          const line = pending.slice(0, newline).trim();
+          pending = pending.slice(newline + 1);
+          if (!line) continue;
+          const chunk = JSON.parse(line) as { response?: string; error?: string };
+          if (chunk.error) throw new Error(`Ollama error: ${chunk.error}`);
+          if (chunk.response) { full += chunk.response; send(); }
+        }
+      }
+      // A trailing partial "[SEAR" that never became a tag is real text.
+      if (!sawTag && sentUpTo < full.length) {
+        streamWrite({ type: "delta", text: full.slice(sentUpTo) });
+      }
+      return full;
     }
 
     // Model comparison is checked before every other early-return
@@ -5368,7 +5469,7 @@ Now generate code for this request: "${message}"`;
     console.log(`[MODEL] ${selectedModel} | complex=${isComplex}`);
 
    
-    let aiResponse = await callOllama(fullPrompt, isComplex ? 3000 : 300, wantsDeeperThinking);
+    let aiResponse = await callOllamaStreamed(fullPrompt, isComplex ? 3000 : 300, wantsDeeperThinking);
 
     console.log("RAW AI RESPONSE:");
     console.log(aiResponse);
@@ -5417,7 +5518,8 @@ Now generate code for this request: "${message}"`;
       }
 
       const followUpPrompt = `System Instruction:\n${metaSystemInstruction}\n\n` + mcpContext + `Conversation History:\n${recentHistory}\n\n` + `User Request:\n${message}`;
-      aiResponse = await callOllama(followUpPrompt, isComplex ? 3000 : 400, wantsDeeperThinking);
+      if (canStream) streamWrite({ type: "reset", status: "Checking your files..." });
+      aiResponse = await callOllamaStreamed(followUpPrompt, isComplex ? 3000 : 400, wantsDeeperThinking);
 
       console.log("FINAL AI RESPONSE AFTER MCP TOOL CALL:");
       console.log(aiResponse);
@@ -5427,6 +5529,9 @@ Now generate code for this request: "${message}"`;
     const soundsUncertain = !mcpToolMatch && isPlainChatTurn && !searchMatch && UNCERTAINTY_PATTERN.test(aiResponse);
 
     if (searchMatch || soundsUncertain) {
+      // Whatever was streamed (nothing for a tag; the unsure answer for
+      // soundsUncertain) is replaced by the answer from the search results.
+      if (canStream) streamWrite({ type: "reset", status: "Searching the web..." });
       let searchQuery: string;
       if (searchMatch) {
         searchQuery = searchMatch[1].trim();
@@ -5465,7 +5570,7 @@ Now generate code for this request: "${message}"`;
         `You have already searched the web for this — do not output a [SEARCH: ...] tag. Answer from the results above, or say honestly that they didn't answer it.\n\n` +
         `Conversation History:\n${recentHistory}\n\n` + `User Request:\n${message}`;
 
-      aiResponse = await callOllama(followUpPrompt, isComplex ? 3000 : 400, wantsDeeperThinking);
+      aiResponse = await callOllamaStreamed(followUpPrompt, isComplex ? 3000 : 400, wantsDeeperThinking);
 
       console.log("FINAL AI RESPONSE AFTER SEARCH:");
       console.log(aiResponse);
