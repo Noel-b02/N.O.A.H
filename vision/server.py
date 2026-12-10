@@ -43,6 +43,12 @@ RECOGNITION_WINDOW = int(os.environ.get("VISION_RECOGNITION_WINDOW", "5"))
 # doesn't retrigger a greeting; short enough that a genuinely new visit
 # later the same day does.
 REANNOUNCE_COOLDOWN_SECONDS = float(os.environ.get("VISION_REANNOUNCE_COOLDOWN_SECONDS", "300"))
+# Someone walking into frame is usually caught moving or side-on for the
+# first frame or two, which reads as "unknown" before the next frame
+# recognises them — that announced a stranger, then "welcome back", on
+# nearly every arrival. A stranger is now only announced once "unknown" has
+# held this long (a few scan ticks) without turning into a known name.
+UNKNOWN_CONFIRM_SECONDS = float(os.environ.get("VISION_UNKNOWN_CONFIRM_SECONDS", "8"))
 
 FACES_FILE = os.path.join(os.path.dirname(__file__), "faces.json")
 
@@ -236,6 +242,7 @@ _state_lock = threading.Lock()
 _pending_events = []
 _current_identity = None  # None | "unknown" | a known name
 _last_announced = {}  # name-or-"unknown" -> unix timestamp
+_unknown_since = None  # start of the current "unknown" stretch, until it's announced
 # Raw per-tick reads (only appended when the camera actually produced a
 # frame) — _current_identity is derived from this window, not from any
 # single tick. See compute_effective_identity below.
@@ -276,8 +283,29 @@ def compute_effective_identity(window):
     return None
 
 
+def note_identity(identity, latest_raw, now):
+    """Records this tick's verdict and queues any greeting. Call with _state_lock held.
+    latest_raw is this tick's own read, so a stranger who has already walked
+    off (but still lingers in the window) isn't announced after they've gone."""
+    global _current_identity, _unknown_since
+    if identity != _current_identity:
+        _current_identity = identity
+        _unknown_since = now if identity == "unknown" else None
+        if identity is not None and identity != "unknown":
+            if now - _last_announced.get(identity, 0) >= REANNOUNCE_COOLDOWN_SECONDS:
+                _last_announced[identity] = now
+                _pending_events.append({"type": "known", "name": identity})
+    # Strangers wait for UNKNOWN_CONFIRM_SECONDS first (see its comment).
+    if (identity == "unknown" and latest_raw == "unknown" and _unknown_since is not None
+            and now - _unknown_since >= UNKNOWN_CONFIRM_SECONDS):
+        _unknown_since = None
+        if now - _last_announced.get("unknown", 0) >= REANNOUNCE_COOLDOWN_SECONDS:
+            _last_announced["unknown"] = now
+            _pending_events.append({"type": "unknown", "name": None})
+
+
 def scan_loop():
-    global _current_identity, _camera_reachable
+    global _camera_reachable
     while True:
         # A live enrolment holds the camera for its whole session — skip
         # scanning until it's done rather than fight it for the device.
@@ -310,18 +338,7 @@ def scan_loop():
                 # rather than let it count as a "nobody's there" vote.
                 if frame is not None:
                     _recent_identities.append(raw_identity)
-                identity = compute_effective_identity(_recent_identities)
-
-                if identity != _current_identity:
-                    _current_identity = identity
-                    if identity is not None:
-                        now = time.time()
-                        if now - _last_announced.get(identity, 0) >= REANNOUNCE_COOLDOWN_SECONDS:
-                            _last_announced[identity] = now
-                            if identity == "unknown":
-                                _pending_events.append({"type": "unknown", "name": None})
-                            else:
-                                _pending_events.append({"type": "known", "name": identity})
+                note_identity(compute_effective_identity(_recent_identities), raw_identity, time.time())
         except Exception as e:
             print(f"[vision] Scan loop error (non-fatal, retrying next tick): {e}")
 
