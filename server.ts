@@ -10,7 +10,7 @@ import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSumm
 import { webSearch, WebSearchResult } from './search';
 import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
-import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt } from "./backgroundPrompts";
+import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, parseIntent, recallTopicPrompt, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 
 dotenv.config();
@@ -216,6 +216,24 @@ async function isRelatedToLastSearch(message: string): Promise<boolean> {
     return related;
   } catch (err: any) {
     console.warn("[search] Follow-up check failed (treating as a new subject):", err.message);
+    return false;
+  }
+}
+
+// Same check for a recall answer: does "give me specifics" carry on from
+// "what did we talk about yesterday?", or is "are all your services up?"
+// something new? Without it, the 3 messages after any recall question all
+// got the old conversation — seen live swallowing a status question.
+let stickyRecallTopic = "";
+async function isRelatedToLastRecall(message: string): Promise<boolean> {
+  const prompt = searchFollowupPrompt({ topic: stickyRecallTopic, message, source: "looked through its earlier conversations with the user" });
+  try {
+    const raw = await callOllamaModel(prompt, 5, CHAT_MODEL, 20000, 0);
+    const related = /FOLLOWUP/i.test(raw) && !/\bNEW\b/i.test(raw);
+    console.log(`[recall] Follow-up check: ${related ? "same topic — reusing what was found" : "new subject"} (model said ${JSON.stringify(raw.trim())})`);
+    return related;
+  } catch (err: any) {
+    console.warn("[recall] Follow-up check failed (treating as a new subject):", err.message);
     return false;
   }
 }
@@ -474,12 +492,15 @@ function findArchivesByDate(targetDate: Date): ArchivedSession[] {
 
 function searchArchivesByKeyword(keyword: string): { date: string; line: string }[] {
   const results: { date: string; line: string }[] = [];
-  const lowerKeyword = keyword.toLowerCase();
+  // From the start of a word, so "Amy" doesn't match "alamy.com" (seen
+  // live: an old image link turned into "yes, you mentioned Amy"), while
+  // "pineapple" still finds "pineapples".
+  const wordStart = new RegExp(`(?<![\\p{L}\\p{N}])${keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "iu");
   for (const file of listArchiveFiles()) {
     const session = loadArchive(file);
     if (!session) continue;
     for (const line of session.messages) {
-      if (line.toLowerCase().includes(lowerKeyword)) {
+      if (wordStart.test(line)) {
         results.push({ date: session.archivedAt, line });
       }
     }
@@ -585,6 +606,33 @@ const REMEMBER_QUESTION_PATTERN = /\b(do|does|did)\s+(you|we)\s+remember\b/i;
 // an instruction for Noah to store anything — but it contains "remember"
 // just as literally as an imperative would, so it needs the same carve-out.
 const FORGETFUL_STATEMENT_PATTERN = /\b(i|we)\s+(can'?t|cannot|couldn'?t|could not|don'?t|do not)\s+remember\b/i;
+
+// "yesterday", "this morning", "3 days ago", "on Monday" — only used once a
+// message is already known to be about past conversations (otherwise
+// "what's the weather today?" would read as a question about today's chat).
+function extractRelativeDate(message: string): Date | null {
+  const m = message.toLowerCase();
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const daysAgo = (n: number) => { const d = new Date(today); d.setDate(d.getDate() - n); return d; };
+  if (/\bday before yesterday\b/.test(m)) return daysAgo(2);
+  if (/\b(yesterday|last night)\b/.test(m)) return daysAgo(1);
+  const WORDS: Record<string, number> = { a: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, couple: 2 };
+  const ago = m.match(/\b(\d{1,2}|a|one|two|three|four|five|six|a couple of|couple of)\s+days?\s+ago\b/);
+  if (ago) {
+    const word = ago[1].replace(/^a couple of$|^couple of$/, "couple");
+    const n = /^\d+$/.test(word) ? parseInt(word, 10) : WORDS[word];
+    if (n) return daysAgo(n);
+  }
+  if (/\b(today|this (morning|afternoon|evening)|tonight|earlier today)\b/.test(m)) return today;
+  const DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+  const wd = m.match(/\b(?:on|last|this past|past)\s+(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/);
+  if (wd) {
+    const back = (today.getDay() - DAYS.indexOf(wd[1]) + 7) % 7 || 7;
+    return daysAgo(back);
+  }
+  return null;
+}
 
 function extractTopicKeyword(message: string): string {
   const aboutMatch = message.match(/about\s+(.+?)[\?\.!]?$/i);
@@ -1924,6 +1972,25 @@ async function visionFetch(pathname: string, init?: RequestInit, timeoutMs = 400
   const res = await fetch(`${VISION_SERVICE_URL}${pathname}`, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   const data = await res.json().catch(() => ({}));
   return { ok: res.ok, status: res.status, data };
+}
+
+// "scan my cat's face" / "scan Cheesestring's face" (a pet Noah knows from
+// memory) — the face model only finds human faces, so a scan would just
+// run until it timed out. Returns the pet's name ("" if unnamed), or null.
+const ANIMAL_FACE_PATTERN = /\b(cat|dog|pet|kitten|kitty|puppy|animal)(?:'s|s'?)?\s+face|\b(?:scan|enrol+|remember|learn)\s+(?:my|the|our|this|that)\s+(?:cat|dog|pet|kitten|kitty|puppy)\b/i;
+function petFaceRequest(message: string, target: string | null): string | null {
+  const squash = (s: string) => s.toLowerCase().replace(/[^a-z]/g, "");
+  try {
+    const facts = JSON.parse(loadMemory())?.facts ?? {};
+    for (const [key, value] of Object.entries(facts)) {
+      if (!/(cat|dog|pet|kitten|puppy|rabbit|hamster|horse|bird|fish)/i.test(key) || typeof value !== "string") continue;
+      // "cheese strings face" (as transcribed) squashes to "cheesestringsface".
+      if ((target && squash(target) === squash(value)) || new RegExp(`${squash(value)}s?face`).test(squash(message))) return value;
+    }
+  } catch {
+    // no memory — fall back to the wording
+  }
+  return ANIMAL_FACE_PATTERN.test(message) ? "" : null;
 }
 
 // A name as already enrolled: same name in any case, or a short form of
@@ -3758,7 +3825,11 @@ app.get('/api/vision/live/status', async (_, res) => {
     }
     // How the scan ended goes into the conversation once, so Noah knows
     // about it afterwards ("did it work?").
-    if (["done", "cancelled", "error"].includes(s.phase) && s.id && !recordedLiveEnrollments.has(s.id)) {
+    // Only a scan that just ended: recordedLiveEnrollments is forgotten when
+    // Noah restarts, and the vision service keeps the last scan around, so
+    // an old one would otherwise be announced again after every restart.
+    const justEnded = typeof s.endedSecondsAgo === "number" && s.endedSecondsAgo < 30;
+    if (["done", "cancelled", "error"].includes(s.phase) && s.id && justEnded && !recordedLiveEnrollments.has(s.id)) {
       recordedLiveEnrollments.add(s.id);
       if (pendingFaceConfirm?.kind === "live") pendingFaceConfirm = null;
       conversationHistory.push(`Assistant: ${s.message}`);
@@ -3961,6 +4032,29 @@ app.post('/api/chat', async (req, res) => {
     }
   }
 
+  // --- What is this message about? ---
+  // noah:4b names it (see intentPrompt) instead of keyword lists, which
+  // missed any phrasing nobody had thought of ("who do you see?" never
+  // reached the camera). 85/88 on distill/intentcheck.ts vs 67/88 for the
+  // keywords, ~0.2 s. Look-ups go by this alone (intentSays); actions that
+  // change something still need their keywords and this only confirms them
+  // (intentAllows), since a wrong guess there acts — turns the camera on,
+  // starts a long 3D job. If the check fails, the keywords decide as before.
+  const previousReplyTail = [...conversationHistory].reverse().find(h => h.startsWith("Assistant"))?.replace(/^Assistant[^:]*:\s*/, "").slice(-400);
+  let intent: Intent | null = null;
+  try {
+    // 30s: pays the chat model's reload if it was unloaded after idling,
+    // which the reply would need anyway.
+    const raw = await callOllamaModel(intentPrompt({ message, tools: getMcpToolSummary(), previousReply: previousReplyTail, hasImage: hasAttachedImage }), 5, CHAT_MODEL, 30000, 0);
+    intent = parseIntent(raw);
+    console.log(`[intent] ${intent ?? `unclear ("${raw.trim()}") — using keywords`}`);
+  } catch (err: any) {
+    console.log(`[intent] check failed (${err.message}) — using keywords`);
+  }
+  const intentSays = (label: Intent, keywordsSay: boolean) => intent ? intent === label : keywordsSay;
+  // BIG is "needs care/tools", not a different subject, so it doesn't veto.
+  const intentAllows = (labels: Intent[], keywordsSay: boolean) => keywordsSay && (!intent || intent === "BIG" || labels.includes(intent));
+
   // --- Faces: enrol, name, list, forget ---
   // Answered before anything else reads the message: "remember this face",
   // "forget Sarah's face" and "that's Sarah" would otherwise be taken as
@@ -3977,12 +4071,15 @@ app.post('/api/chat', async (req, res) => {
   const ENROLL_FACE_TRIGGER_PATTERN = /\bremember (?:this|that|him|her|them)\b[\s\S]{0,20}\b(?:face|person)\b/i;
   // "my face" / "me" means whoever is talking (see resolveSpeaker); on
   // Telegram that's always the owner (the bot only answers the owner).
-  const rawLiveTarget = liveEnrollTarget(message);
+  // Keywords find the request; the 4B confirms it's about faces (it vetoes
+  // "scan my face for the 3D printer" and the like).
+  const keywordLiveTarget = liveEnrollTarget(message);
+  const rawLiveTarget = intentAllows(["FACES", "CAMERA"], keywordLiveTarget !== null) ? keywordLiveTarget : null;
   const liveTarget = rawLiveTarget === SELF
     ? (channel === "telegram" ? ownerName() ?? "?" : await resolveSpeaker(message))
     : rawLiveTarget;
   const faceEnrollName = hasAttachedImage
-    ? (ENROLL_FACE_TRIGGER_PATTERN.test(message) ? extractEnrollName(message) : null) ?? (liveTarget && !liveTarget.startsWith("?") ? liveTarget : null)
+    ? (intentAllows(["FACES", "CAMERA", "MEMORY", "IMAGE"], ENROLL_FACE_TRIGGER_PATTERN.test(message)) ? extractEnrollName(message) : null) ?? (liveTarget && !liveTarget.startsWith("?") ? liveTarget : null)
     : null;
   const looksLikeFaceEnrollRequest = faceEnrollName !== null;
   console.log("LOOKS LIKE FACE ENROLL REQUEST:", looksLikeFaceEnrollRequest, "| name:", faceEnrollName, "| live:", liveTarget);
@@ -4034,7 +4131,22 @@ app.post('/api/chat', async (req, res) => {
       }
     }
 
-    if (FACE_LIST_PATTERN.test(message)) {
+    const keywordForget = faceToForget(message);
+    const rawForget = intentAllows(["FACES", "CAMERA", "MEMORY"], keywordForget !== null) ? keywordForget : null;
+
+    // "That's Sarah" right after "Someone I don't recognize just showed up."
+    const lastAssistant = [...conversationHistory].reverse().find(line => line.startsWith("Assistant"));
+    const strangerCandidate = !hasAttachedImage && channel !== "telegram" && message.trim().split(/\s+/).length <= 10
+      && lastAssistant?.includes("Someone I don't recognize just showed up.") ? strangerName(message) : null;
+    const stranger = intentAllows(["FACES", "CAMERA", "CHAT"], strangerCandidate !== null) ? strangerCandidate : null;
+
+    // "Who do you know?" — or anything the 4B files under faces that isn't
+    // one of the actions below ("can you learn what my girlfriend looks
+    // like?" gets the list plus how to add someone).
+    const facesQuestion = intent
+      ? intent === "FACES" && !rawLiveTarget && !rawForget && !looksLikeFaceEnrollRequest && !stranger
+      : FACE_LIST_PATTERN.test(message);
+    if (facesQuestion) {
       const faces = enrolledFaces();
       if (faces.length === 0) {
         return faceReply(`I don't know anyone's face yet. Say "scan my face" and I'll learn yours with the camera.`);
@@ -4049,11 +4161,11 @@ app.post('/api/chat', async (req, res) => {
           ? ` You've only got ${plural(f.samples, "sample")} — say "scan my face" to add more and I'll recognise you more reliably.`
           : ` ${f.name} has only ${plural(f.samples, "sample")} — "scan ${f.name}'s face" would make recognising them more reliable.`;
       }
+      if (!FACE_LIST_PATTERN.test(message)) reply += ` To teach me someone new, say "scan <their name>'s face" while they're in front of the camera.`;
       if (!isVisionEnabled()) reply += " (The camera's turned off right now, so I'm not recognising anyone.)";
       return faceReply(reply);
     }
 
-    const rawForget = faceToForget(message);
     const forgetName = rawForget === SELF
       ? (channel === "telegram" ? ownerName() ?? "?self" : await resolveSpeaker(message))
       : rawForget;
@@ -4063,6 +4175,11 @@ app.post('/api/chat', async (req, res) => {
       if (!match) return faceReply(`I don't have a saved face for ${forgetName}.`);
       pendingFaceConfirm = { kind: "forget", name: match.name, createdAt: Date.now() };
       return faceReply(`Forget ${match.name}'s face? That deletes all ${plural(match.samples, "sample")} and can't be undone.`);
+    }
+
+    const pet = looksLikeFaceEnrollRequest || liveTarget ? petFaceRequest(message, faceEnrollName ?? liveTarget) : null;
+    if (pet !== null) {
+      return faceReply(`I can only learn people's faces — my face recognition doesn't work on animals, so I can't learn ${pet ? `${pet}'s` : "a pet's"} face, sorry.`);
     }
 
     if (looksLikeFaceEnrollRequest) {
@@ -4101,10 +4218,6 @@ app.post('/api/chat', async (req, res) => {
       return faceReply(reply, { faceScan: { started: true, name: r.data.name } });
     }
 
-    // "That's Sarah" right after "Someone I don't recognize just showed up."
-    const lastAssistant = [...conversationHistory].reverse().find(line => line.startsWith("Assistant"));
-    const stranger = !hasAttachedImage && channel !== "telegram" && message.trim().split(/\s+/).length <= 10
-      && lastAssistant?.includes("Someone I don't recognize just showed up.") ? strangerName(message) : null;
     if (stranger) {
       const r = await visionFetch("/enroll/recent", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: stranger }) });
       if (r.status === 409 && r.data?.detail?.conflict) {
@@ -4136,12 +4249,12 @@ app.post('/api/chat', async (req, res) => {
   const MESH_MIRROR_PATTERN = /\b(mirror|flip)\s+(it|the (model|mesh))\b/i;
   const MESH_SIMPLIFY_PATTERN = /\b(simplify|decimate|reduce the (poly|polygon|face)( ?count)?|lower the (poly|polygon|detail)( ?count| level)?|fewer (polygons|faces|triangles))\b.{0,20}\b(it|the (model|mesh))?\b/i;
   const MESH_FILL_HOLES_PATTERN = /\b(fill|patch|close)\s+(the\s+)?(holes?|gaps?)\b/i;
-  const looksLikeMeshEditRequest = (
+  const looksLikeMeshEditRequest = intentAllows(["3D"], (
     MESH_SCALE_PATTERN.test(message) ||
     MESH_MIRROR_PATTERN.test(message) ||
     MESH_SIMPLIFY_PATTERN.test(message) ||
     MESH_FILL_HOLES_PATTERN.test(message)
-  );
+  ));
   console.log("LOOKS LIKE MESH EDIT REQUEST:", looksLikeMeshEditRequest);
 
   // "Edit this photo to look like a painting" contains "edit," which
@@ -4152,7 +4265,7 @@ app.post('/api/chat', async (req, res) => {
   // without a photo, with its own 3D-vocabulary exclusion (rather than
   // referencing looksLikeFusionRequest, which doesn't exist as a variable
   // yet at this point in the file).
-  const looksLikeImageEditRequest = hasAttachedImage && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !IMAGE_EDIT_3D_EXCLUDE_PATTERN.test(message) && IMAGE_EDIT_TRIGGER_PATTERN.test(message);
+  const looksLikeImageEditRequest = hasAttachedImage && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !IMAGE_EDIT_3D_EXCLUDE_PATTERN.test(message) && intentAllows(["IMAGE"], IMAGE_EDIT_TRIGGER_PATTERN.test(message));
   console.log("LOOKS LIKE IMAGE EDIT REQUEST:", looksLikeImageEditRequest);
 
   // Model comparison ("compare qwen3.5:4b and qwen3.5:9b on: write a haiku").
@@ -4270,11 +4383,14 @@ app.post('/api/chat', async (req, res) => {
     }
   }
 
-  const recallDate = extractDateFromMessage(message);
+  const explicitRecallDate = extractDateFromMessage(message);
   const mentionsRecall = RECALL_TRIGGER_PATTERN.test(message);
-  const isRecallQuery = !wantsModification && (
-    mentionsRecall || (recallDate !== null && /what|talk|discuss|speak|say/i.test(message))
+  const isRecallQuery = !wantsModification && intentSays("RECALL",
+    mentionsRecall || (explicitRecallDate !== null && /what|talk|discuss|speak|say/i.test(message))
   );
+  // "yesterday" / "this morning" / "on Monday" count only for a recall
+  // question — "what's the weather today?" isn't about today's chat.
+  const recallDate = explicitRecallDate ?? (isRecallQuery ? extractRelativeDate(message) : null);
 
   // "What did we talk about on Telegram" narrows a recall (date- or
   // topic-based) to only channel-tagged messages — see channelTag in
@@ -4289,13 +4405,22 @@ app.post('/api/chat', async (req, res) => {
   // Same exclusions as isStickySearchFollowup below and for the same
   // confirmed-live reason — an unrelated, clearly-distinct request landing
   // during this sticky window shouldn't get swallowed by it either.
-  const isStickyRecallFollowup = !wantsModification && !isRecallQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickyRecallTurnsRemaining > 0;
+  // With the intent check: only plain chat can be a follow-up (a camera,
+  // status or weather question is something new), and only if the 4B says
+  // it carries on from the recall question. A new subject drops the old
+  // conversation, same as sticky search results below.
+  const couldBeStickyRecallFollowup = !wantsModification && !isRecallQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickyRecallTurnsRemaining > 0;
+  const isStickyRecallFollowup = couldBeStickyRecallFollowup && (!intent || ((intent === "CHAT" || intent === "BIG") && await isRelatedToLastRecall(message)));
+  if (intent && stickyRecallTurnsRemaining > 0 && !isRecallQuery && !isStickyRecallFollowup) {
+    stickyRecallContext = "";
+    stickyRecallTurnsRemaining = 0;
+  }
 
   // "What does core integrity mean" is answered fine from the general explanation now in personality.txt — but "why isn't it 100%" or "what's down" needs the actual live health state, which the model has no way to
   // know on its own. This always fetches fresh (no sticky reuse): unlike a search result, service health can flip within seconds, so reusing stale
   // status from a previous turn would risk telling the user a service is down when it's since recovered, or vice versa.
   const STATUS_TRIGGER_PATTERN = /\b(core integrity|neural load|model temp|diverg(ence)?[\s_-]?buf(fer)?|system status|what'?s down|which service|is (everything|anything) (down|broken|working|up)|are you (down|working|online)|health check)\b/i;
-  const looksLikeStatusQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && STATUS_TRIGGER_PATTERN.test(message);
+  const looksLikeStatusQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && intentSays("STATUS", STATUS_TRIGGER_PATTERN.test(message));
 
   // "Who showed up" / "who's there" needs the vision service's actual
   // current camera state, not a guess — without this, the model has nothing
@@ -4303,8 +4428,11 @@ app.post('/api/chat', async (req, res) => {
   // out of its context window, and (confirmed directly) will fabricate an
   // answer rather than say it doesn't know. Same "fetch real data, inject it,
   // let the model phrase the answer" pattern as looksLikeStatusQuery above.
-  const VISION_STATUS_TRIGGER_PATTERN = /\b(who('?s| is| was) (there|here|around|present|watching)|who (just )?(showed up|showing up|walked in|appeared|arrived)|who did you see|is (anyone|someone) (there|here)|who'?s in (the (room|frame|view)))\b/i;
-  const looksLikeVisionStatusQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && VISION_STATUS_TRIGGER_PATTERN.test(message);
+  // Confirmed live: "who do you see right now?", "so you don't see me?" and
+  // "who do you see in the camera?" all missed the narrower original and
+  // went to plain chat, where the model said it had no camera access.
+  const VISION_STATUS_TRIGGER_PATTERN = /\b(who('?s| is| was) (there|here|around|present|watching)|who (just )?(showed up|showing up|walked in|appeared|arrived)|who did you see|who (do|can|could) you (see|spot)|(do|can|could) you (see|spot|recogni[sz]e) (me|anyone|anybody|someone|somebody|him|her|them|us|my face|who)|(don'?t|can'?t|cannot) see me|is (anyone|someone|anybody|somebody) (there|here|on (the )?camera)|who'?s (in|on) (the |my )?(room|frame|view|camera|webcam|screen)|who'?s in front of (the |my )?(camera|webcam|computer|pc|desk|screen)|what (do|can) you see (on|through|in|with) (the |my |your )?(camera|webcam)|what('?s| is| does) (the |my |your )?(camera|webcam) (see|seeing|showing))\b/i;
+  const looksLikeVisionStatusQuery = !hasAttachedImage && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && intentSays("CAMERA", VISION_STATUS_TRIGGER_PATTERN.test(message));
 
   // "What's my GPU" / "how much VRAM do I have" is a factual question about
   // the user's own machine, not about Noah's own operational health —
@@ -4314,21 +4442,21 @@ app.post('/api/chat', async (req, res) => {
   // risks exactly the kind of cross-trigger collision already found once
   // this session (the sticky-search-followup bug).
   const HARDWARE_TRIGGER_PATTERN = /\b(what'?s my (gpu|hardware|vram)|how much vram|what gpu (do i have|am i running)|my (graphics|video) card|check my hardware)\b/i;
-  const looksLikeHardwareQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && HARDWARE_TRIGGER_PATTERN.test(message);
+  const looksLikeHardwareQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && intentSays("HARDWARE", HARDWARE_TRIGGER_PATTERN.test(message));
 
   // "What models can I run" — combines real data (already-pulled models,
   // via listPulledModels' actual file sizes) with OLLAMA_MODEL_VRAM_TABLE's
   // necessarily-approximate suggestions for what else would fit. Same
   // "own intent, not folded into status" reasoning as hardware above.
   const MODEL_RECOMMEND_TRIGGER_PATTERN = /\b(what models? (can|could|should) i run|recommend(ed)? (a |an )?(ollama )?model|which models? (fit|would fit)|models? for my (gpu|hardware|vram))\b/i;
-  const looksLikeModelRecommendQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && MODEL_RECOMMEND_TRIGGER_PATTERN.test(message);
+  const looksLikeModelRecommendQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && intentSays("MODELS", MODEL_RECOMMEND_TRIGGER_PATTERN.test(message));
 
   // "Give me today's headlines" is a news-digest request, not a factual
   // lookup — it gets its own trigger and its own fetch path (SearXNG's news
   // category + day filter) rather than a plain web search, which just
   // surfaces static homepages for a bare term like "headlines".
   const HEADLINES_TRIGGER_PATTERN = /\b(headlines|breaking news|today'?s news|news today|on the news|what'?s (been )?reported|happening in the world)\b/i;
-  const looksLikeHeadlinesQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && HEADLINES_TRIGGER_PATTERN.test(message);
+  const looksLikeHeadlinesQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && intentSays("NEWS", HEADLINES_TRIGGER_PATTERN.test(message));
 
   const SEARCH_TRIGGER_PATTERN = /\b(latest news|who won|release date|launch date|premiere date|when('s| is| does| will).{0,30}(come out|coming out|releas(e|ing)|drop(ping)?|launch(ing)?|premier(e|ing))|current (weather|price|score|exchange rate)|how much (is|does|would)|price of|what'?s the weather|weather (today|forecast|right now))\b/i;
   // Weather gets real forecast numbers from Open-Meteo (weather.ts) instead
@@ -4338,9 +4466,9 @@ app.post('/api/chat', async (req, res) => {
   // and Noah can still search if the forecast doesn't cover the question).
   const WEATHER_TRIGGER_PATTERN = /\b(weather|forecast|temperatures?|how (hot|cold|warm)|(chance of|going to|gonna|will it|is it) rain|raining|rainy|snow(ing|y)?|windy|umbrella|sunny|frosty?|highs? and lows?)\b/i;
   const looksLikeWeatherQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !hasAttachedImage &&
-    WEATHER_TRIGGER_PATTERN.test(message) && !/\b(gpu|cpu|graphics card|vram|computer|pc|laptop|model temp)/i.test(message);
+    intentSays("WEATHER", WEATHER_TRIGGER_PATTERN.test(message) && !/\b(gpu|cpu|graphics card|vram|computer|pc|laptop|model temp)/i.test(message));
 
-  const looksLikeSearchQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeWeatherQuery && SEARCH_TRIGGER_PATTERN.test(message);
+  const looksLikeSearchQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeWeatherQuery && intentSays("SEARCH", SEARCH_TRIGGER_PATTERN.test(message));
 
   // A follow-up on an already-answered search or headlines request (e.g.
   // "give me the link to the sites you used", "which one said that") —
@@ -4367,7 +4495,7 @@ app.post('/api/chat', async (req, res) => {
     stickySearchTopic = "";
   }
 
-  const looksLikeFusionRequest = !looksLikeMeshEditRequest && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !isStickySearchFollowup && FUSION_TRIGGER_PATTERN.test(message);
+  const looksLikeFusionRequest = !looksLikeMeshEditRequest && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !isStickySearchFollowup && intentAllows(["3D", "IMAGE"], FUSION_TRIGGER_PATTERN.test(message));
 
   // A Fusion request either describes explicit parametric geometry (shape
   // words, dimensions) — handled by the existing code-generation path — or
@@ -4395,7 +4523,7 @@ app.post('/api/chat', async (req, res) => {
   // IMAGE_GEN_TRIGGER_PATTERN's "make ... photo" actually matches "make
   // this photo darker," so without this an attached-photo mood request
   // would tie with plain text-to-image generation.
-  const looksLikeImageGenRequest = !looksLikeMeshEditRequest && !looksLikeImageEditRequest && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !isStickySearchFollowup && !looksLikeFusionRequest && IMAGE_GEN_TRIGGER_PATTERN.test(message);
+  const looksLikeImageGenRequest = !looksLikeMeshEditRequest && !looksLikeImageEditRequest && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !isStickySearchFollowup && !looksLikeFusionRequest && intentAllows(["IMAGE"], IMAGE_GEN_TRIGGER_PATTERN.test(message));
   console.log("LOOKS LIKE IMAGE GEN REQUEST:", looksLikeImageGenRequest);
 
   // Ollama's "thinking" mode measurably improves how carefully the model reasons through a request, but costs ~10-15+ seconds of extra latency
@@ -4443,7 +4571,15 @@ app.post('/api/chat', async (req, res) => {
   // the [MCP_TOOL: ...] tag); if the check fails, that's still the fallback.
   // Image questions are answered by CODE_MODEL directly, so skip them.
   let isComplex = ruleSaysComplex;
-  if (!ruleSaysComplex && !hasAttachedImage) {
+  if (!ruleSaysComplex && intent && !hasAttachedImage) {
+    // Already decided by the intent check above — no second call. Anything
+    // the 4B filed under a topic that wasn't acted on (a SETTINGS or MEMORY
+    // message the other checks passed on, a stray label on "yes please"
+    // to a file offer) gets the bigger model to be safe; only plain chat
+    // and weather stay small.
+    isComplex = !(intent === "CHAT" || intent === "WEATHER");
+    console.log(`[route] ${isComplex ? "BIG" : "SMALL"} (from intent ${intent})`);
+  } else if (!ruleSaysComplex && !hasAttachedImage) {
     // Only the end of the last reply — that's where an offer ("want me to
     // save that to a file?") sits, and long replies would slow the check.
     const previousReply = [...conversationHistory].reverse().find(h => h.startsWith("Assistant"))?.replace(/^Assistant[^:]*:\s*/, "").slice(-400);
@@ -5638,13 +5774,19 @@ Now generate code for this request: "${message}"`;
           }))
           .filter(s => s.messages.length > 0);
         const dateLabel = recallDate.toDateString();
+        // Today's chat so far isn't archived yet — it's the conversation
+        // history already in the prompt, so "this morning" mustn't get "no record".
+        const isToday = dateLabel === new Date().toDateString();
+        const todayNote = isToday ? `The current conversation (the chat history above) is also from today — use it too.\n` : "";
         recallContext = sessions.length > 0
           ? `--- ARCHIVED CONVERSATION FROM ${dateLabel}${channelLabel} ---\n` +
             sessions.map(s => s.messages.join("\n")).join("\n---\n") +
             `\n--- END ARCHIVED CONVERSATION ---\n` +
             `Every message between the markers above happened on ${dateLabel} — that is the true date of this whole block, no matter what other dates get mentioned in the conversation text itself (the user may have been asking about a different day within it). ` +
-            `Answer the user's question about ${dateLabel} by summarizing what these messages show. Do not claim you have no record of ${dateLabel}: you are looking at it right now.\n\n`
-          : `--- NOTE: No archived conversation${channelLabel} was found for ${dateLabel}. Tell the user you have no record of that day${channelLabel}. ---\n\n`;
+            `Answer the user's question about ${dateLabel} by summarizing what these messages show. Do not claim you have no record of ${dateLabel}: you are looking at it right now.\n` + todayNote + `\n`
+          : isToday
+            ? `--- NOTE: Everything from today is in the current conversation (the chat history above). Answer from that. ---\n\n`
+            : `--- NOTE: No archived conversation${channelLabel} was found for ${dateLabel}. Tell the user you have no record of that day${channelLabel}. ---\n\n`;
       } else {
         // Strip the channel phrase itself before extracting the topic
         // keyword — otherwise "what did we talk about pineapple on
@@ -5653,21 +5795,55 @@ Now generate code for this request: "${message}"`;
         // string" regex has no way to know "on telegram" is a qualifier,
         // not part of the topic), which then matches nothing.
         const topicSource = recallChannel ? message.replace(CHANNEL_TRIGGER_PATTERN, "").trim() : message;
-        const topic = extractTopicKeyword(topicSource);
-        const hits = (topic.length >= 3 ? searchArchivesByKeyword(topic) : [])
-          .filter(h => !STALE_NO_MEMORY_REPLY_PATTERN.test(h.line))
-          .filter(h => !recallChannel || h.line.includes("(Telegram)"))
-          .slice(0, 30);
-        recallContext = hits.length > 0
-          ? `--- ARCHIVED MENTIONS OF "${topic}"${channelLabel} ---\n` +
-            hits.map(h => `[${new Date(h.date).toDateString()}] ${h.line}`).join("\n") +
-            `\n--- END ARCHIVED MENTIONS ---\nAnswer the user's question using the archived mentions above.\n\n`
-          : `--- NOTE: No archived mentions of "${topic}"${channelLabel} were found. Tell the user you have no record of discussing that${channelLabel}. ---\n\n`;
+        // The 4B picks the one word to look for ("did I mention Amy's visit
+        // before?" -> "Amy"); the old "everything after 'about'" rule
+        // searched for whole phrases like "my job last week", which never
+        // appear word for word. That rule stays as the fallback.
+        let topic = extractTopicKeyword(topicSource);
+        if (intent) {
+          try {
+            const raw = await callOllamaModel(recallTopicPrompt(topicSource), 8, CHAT_MODEL, 15000, 0);
+            const word = (raw.trim().split(/\s+/)[0] ?? "").replace(/[^\p{L}\p{N}'-]/gu, "");
+            topic = /^none$/i.test(word) ? "" : word;
+            console.log(`[recall] search word: ${topic || "(none — recent conversations)"}`);
+          } catch (err: any) {
+            console.log(`[recall] search-word check failed (${err.message}) — using "${topic}"`);
+          }
+        }
+        if (!topic) {
+          // No particular subject ("what did we talk about on Telegram?") —
+          // the most recent archived conversations.
+          const recent = listArchiveFiles()
+            .map(f => loadArchive(f))
+            .filter((s): s is ArchivedSession => s !== null)
+            .sort((a, b) => a.archivedAt.localeCompare(b.archivedAt))
+            .map(s => ({ ...s, messages: stripStaleNoMemoryReplies(s.messages).filter(m => !recallChannel || m.includes("(Telegram)")) }))
+            .filter(s => s.messages.length > 0)
+            .slice(-2);
+          recallContext = recent.length > 0
+            ? `--- MOST RECENT ARCHIVED CONVERSATIONS${channelLabel} ---\n` +
+              recent.map(s => `[${new Date(s.archivedAt).toDateString()}]\n${s.messages.slice(-60).join("\n")}`).join("\n---\n") +
+              `\n--- END ARCHIVED CONVERSATIONS ---\nAnswer the user's question using these, together with the current conversation above.\n\n`
+            : `--- NOTE: There are no archived conversations${channelLabel}. Answer from the current conversation above, or say you have no record. ---\n\n`;
+        } else {
+          // Newest 30 — a single word like a name can match a lot.
+          const hits = (topic.length >= 3 ? searchArchivesByKeyword(topic) : [])
+            .filter(h => !STALE_NO_MEMORY_REPLY_PATTERN.test(h.line))
+            .filter(h => !recallChannel || h.line.includes("(Telegram)"))
+            .sort((a, b) => a.date.localeCompare(b.date))
+            .slice(-30);
+          recallContext = hits.length > 0
+            ? `--- ARCHIVED MENTIONS OF "${topic}"${channelLabel} ---\n` +
+              hits.map(h => `[${new Date(h.date).toDateString()}] ${h.line}`).join("\n") +
+              `\n--- END ARCHIVED MENTIONS ---\nAnswer the user's question using the archived mentions above.\n\n`
+            : `--- NOTE: No archived mentions of "${topic}"${channelLabel} were found. If the current conversation above doesn't cover it either, tell the user you have no record of discussing that${channelLabel}. ---\n\n`;
+        }
       }
 
       // Keep this context available for a few follow-up turns.
       stickyRecallContext = recallContext;
       stickyRecallTurnsRemaining = STICKY_RECALL_FOLLOWUP_TURNS;
+      stickyRecallTopic = message;
 
       console.log("RECALL CONTEXT:");
       console.log(recallContext);

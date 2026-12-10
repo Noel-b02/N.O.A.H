@@ -1,0 +1,162 @@
+// Checks intentPrompt (what is this message about?) on hand-labelled
+// messages, including real ones from Noah's logs that the keyword lists got
+// wrong. Also scores the old keyword lists on the same messages, for
+// comparison (CHAT and BIG count as one there — keywords never chose between them).
+//
+//   npx tsx distill/intentcheck.ts noah:4b
+import * as fs from "fs";
+import { intentPrompt, parseIntent, Intent } from "../backgroundPrompts";
+import { runModel } from "./jobs";
+
+type C = { m: string; want: Intent; prev?: string; image?: boolean };
+const TOOLS = "filesystem (read_file, write_file, list_directory, ...) on the user's test folder";
+const CASES: C[] = [
+  // CAMERA — the first six are real misses from the logs
+  { m: "Who do you see?", want: "CAMERA" },
+  { m: "Who do you see right now?", want: "CAMERA" },
+  { m: "So you don't see me then?", want: "CAMERA", prev: "I don't see anyone specific right now." },
+  { m: "Okay, who do you see now?", want: "CAMERA" },
+  { m: "Hey Noah, who do you see?", want: "CAMERA" },
+  { m: "No, I mean, like, because if the camera's on, so who do you see in the camera?", want: "CAMERA" },
+  { m: "Who's there?", want: "CAMERA" },
+  { m: "can you see me right now", want: "CAMERA" },
+  { m: "is anyone at my desk?", want: "CAMERA" },
+  { m: "who just walked in?", want: "CAMERA" },
+  { m: "do you recognise the person in front of the camera?", want: "CAMERA" },
+  // FACES
+  { m: "who do you know?", want: "FACES" },
+  { m: "whose faces have you got saved?", want: "FACES" },
+  { m: "scan my face", want: "FACES" },
+  { m: "This is Joshua, scan my face.", want: "FACES" },
+  { m: "remember Sarah's face", want: "FACES" },
+  { m: "add more samples of me", want: "FACES" },
+  { m: "forget Joshua's face", want: "FACES" },
+  { m: "that's my brother Joshua", want: "FACES", prev: "Someone I don't recognize just showed up." },
+  { m: "can you learn what my girlfriend looks like?", want: "FACES" },
+  // WEATHER
+  { m: "Ainoa, what's the weather forecast tomorrow?", want: "WEATHER" },
+  { m: "What about the weather forecast over the weekend?", want: "WEATHER" },
+  { m: "will I need an umbrella today?", want: "WEATHER" },
+  { m: "is it going to snow in Belfast this week?", want: "WEATHER" },
+  { m: "how cold is it outside?", want: "WEATHER" },
+  { m: "what's the temperature in Tokyo right now?", want: "WEATHER" },
+  // NEWS
+  { m: "give me today's headlines", want: "NEWS" },
+  { m: "what's going on in the world today?", want: "NEWS" },
+  { m: "anything big in the news?", want: "NEWS" },
+  // SEARCH
+  { m: "who won the F1 race on Sunday?", want: "SEARCH" },
+  { m: "when does GTA 6 come out?", want: "SEARCH" },
+  { m: "what's the price of an RTX 5090 right now?", want: "SEARCH" },
+  { m: "how much is bitcoin worth today?", want: "SEARCH" },
+  { m: "what time does Tesco close today?", want: "SEARCH" },
+  { m: "did Liverpool win last night?", want: "SEARCH" },
+  // RECALL
+  { m: "what did we talk about yesterday?", want: "RECALL" },
+  { m: "what did I tell you about my job last week?", want: "RECALL" },
+  { m: "remind me what we discussed on Telegram", want: "RECALL" },
+  { m: "did I mention Amy's visit before?", want: "RECALL" },
+  { m: "what were we talking about this morning?", want: "RECALL" },
+  // STATUS
+  { m: "is everything working?", want: "STATUS" },
+  { m: "why isn't core integrity at 100%?", want: "STATUS" },
+  { m: "are all your services up?", want: "STATUS" },
+  { m: "is the speech service down?", want: "STATUS" },
+  // HARDWARE
+  { m: "what GPU do I have?", want: "HARDWARE" },
+  { m: "how much VRAM is free right now?", want: "HARDWARE" },
+  { m: "what graphics card is in this PC?", want: "HARDWARE" },
+  // MODELS
+  { m: "what models can I run on my GPU?", want: "MODELS" },
+  { m: "recommend a model that fits in 16GB", want: "MODELS" },
+  { m: "would a 14B model fit on my card?", want: "MODELS" },
+  // IMAGE
+  { m: "make me an image of a cyberpunk diner", want: "IMAGE" },
+  { m: "draw a cat wearing a top hat", want: "IMAGE" },
+  { m: "generate a picture of a sunset over Belfast", want: "IMAGE" },
+  { m: "edit this photo to look like a painting", want: "IMAGE", image: true },
+  // 3D
+  { m: "make a 3D model of a dragon", want: "3D" },
+  { m: "create a gear with 20 teeth in Fusion", want: "3D" },
+  { m: "make it twice as big", want: "3D", prev: "Here's your 3D model of a dragon — it's open in Fusion 360." },
+  { m: "I want to scan my face for the 3D printer", want: "3D" },
+  { m: "design a phone stand I can 3D print", want: "3D" },
+  { m: "turn this into a 3D model", want: "3D", image: true },
+  // SETTINGS
+  { m: "talk faster please", want: "SETTINGS" },
+  { m: "change your voice to a British one", want: "SETTINGS" },
+  { m: "turn the camera off", want: "SETTINGS" },
+  { m: "use my headset mic", want: "SETTINGS" },
+  // MEMORY
+  { m: "remember that my favourite colour is green", want: "MEMORY" },
+  { m: "change your name to Jarvis", want: "MEMORY" },
+  { m: "update your personality to be a bit more sarcastic", want: "MEMORY" },
+  // BIG
+  { m: "write a Python function that reverses a linked list", want: "BIG" },
+  { m: "why does TypeScript say property does not exist on type never?", want: "BIG" },
+  { m: "list the files in my test folder", want: "BIG" },
+  { m: "read notes.txt and summarise it", want: "BIG" },
+  { m: "plan a 5-day trip to Japan on a budget", want: "BIG" },
+  { m: "what's 17% of 2,340 plus 20% VAT?", want: "BIG" },
+  { m: "yes please", want: "BIG", prev: "Want me to save that list to a file called snacks.txt?" },
+  // CHAT
+  { m: "hey Noah, how's it going?", want: "CHAT" },
+  { m: "I'm really tired today, long shift.", want: "CHAT" },
+  { m: "My cat Cheesestring knocked my mug over again.", want: "CHAT" },
+  { m: "tell me a joke", want: "CHAT" },
+  { m: "what's the capital of France?", want: "CHAT" },
+  { m: "I think Taylor Swift's new album is great.", want: "CHAT" },
+  { m: "I see what you mean", want: "CHAT" },
+  { m: "This is Josh, I'm going to grab my fish.", want: "CHAT", prev: "Welcome back, Joshua!" },
+  { m: "you've changed a lot since I first made you", want: "CHAT" },
+  { m: "the camera on my phone is broken", want: "CHAT" },
+  { m: "I'll check the weather later", want: "CHAT" },
+  { m: "what's a good name for a kitten?", want: "CHAT" },
+  { m: "I'm going to scan some documents later", want: "CHAT" },
+  { m: "ok thanks", want: "CHAT", prev: "Tomorrow in Belfast it'll be overcast, with a high of 8°C." },
+];
+
+// The keyword lists as they are in server.ts, tried in the same order.
+const src = fs.readFileSync(new URL("../server.ts", import.meta.url), "utf8");
+const pattern = (name: string) => eval(src.match(new RegExp(`const ${name} = (/.*/[a-z]*);`))![1]) as RegExp;
+const KEYWORDS: [Intent, RegExp[]][] = [
+  ["FACES", [pattern("FACE_LIST_PATTERN"), /\b(scan|remember|learn|forget|delete|enrol+)\b.{0,25}\bface\b|samples of me/i]],
+  ["RECALL", [pattern("RECALL_TRIGGER_PATTERN")]],
+  ["STATUS", [pattern("STATUS_TRIGGER_PATTERN")]],
+  ["CAMERA", [pattern("VISION_STATUS_TRIGGER_PATTERN")]],
+  ["HARDWARE", [pattern("HARDWARE_TRIGGER_PATTERN")]],
+  ["MODELS", [pattern("MODEL_RECOMMEND_TRIGGER_PATTERN")]],
+  ["NEWS", [pattern("HEADLINES_TRIGGER_PATTERN")]],
+  ["WEATHER", [pattern("WEATHER_TRIGGER_PATTERN")]],
+  ["SEARCH", [pattern("SEARCH_TRIGGER_PATTERN")]],
+  ["3D", [pattern("FUSION_TRIGGER_PATTERN"), pattern("MESH_SCALE_PATTERN")]],
+  ["IMAGE", [pattern("IMAGE_GEN_TRIGGER_PATTERN"), pattern("IMAGE_EDIT_TRIGGER_PATTERN")]],
+];
+const keywordIntent = (m: string): Intent => KEYWORDS.find(([, ps]) => ps.some(p => p.test(m)))?.[0] ?? "CHAT";
+const same = (a: Intent, b: Intent) => a === b || ((a === "CHAT" || a === "BIG" || a === "SETTINGS" || a === "MEMORY") && (b === "CHAT" || b === "BIG" || b === "SETTINGS" || b === "MEMORY"));
+
+async function main() {
+  let kw = 0;
+  const kwMisses: string[] = [];
+  for (const c of CASES) {
+    const got = keywordIntent(c.m);
+    if (same(got, c.want)) kw++; else kwMisses.push(`  want ${c.want}, got ${got}: ${c.m}`);
+  }
+  console.log(`keywords: ${kw}/${CASES.length} (CHAT/BIG/SETTINGS/MEMORY counted as one)`);
+  kwMisses.forEach(x => console.log(x));
+
+  for (const model of process.argv.slice(2)) {
+    let ok = 0, loose = 0, ms = 0;
+    const misses: string[] = [];
+    for (const c of CASES) {
+      const r = await runModel(model, intentPrompt({ message: c.m, tools: TOOLS, previousReply: c.prev, hasImage: c.image }), 5, 0);
+      const got = parseIntent(r.text);
+      ms += r.ms;
+      if (got === c.want) ok++; else misses.push(`  want ${c.want}, got ${got ?? `?${r.text.trim()}`}: ${c.m}`);
+      if (got && same(got, c.want)) loose++;
+    }
+    console.log(`\n${model}: ${ok}/${CASES.length} exact, ${loose}/${CASES.length} counted like the keywords  avg ${Math.round(ms / CASES.length)} ms`);
+    misses.forEach(x => console.log(x));
+  }
+}
+main();

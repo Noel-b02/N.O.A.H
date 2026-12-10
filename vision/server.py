@@ -526,6 +526,7 @@ class LiveEnrollment:
         self.aspect = 4 / 3
         self.latest_jpeg = None
         self.started = time.time()
+        self.ended_at = None
         self.last_sample_at = 0.0
         self.last_centre = None
         self.lock = threading.Lock()
@@ -557,6 +558,7 @@ class LiveEnrollment:
                 "conflict": self.conflict,
                 "message": self.message,
                 "samples": samples_for(self.name),
+                "endedSecondsAgo": round(time.time() - self.ended_at, 1) if self.ended_at else None,
             }
 
     def start(self):
@@ -567,6 +569,7 @@ class LiveEnrollment:
         with self.lock:
             self.phase = phase
             self.message = message
+            self.ended_at = time.time()
             self.fit = False
         self.stop_event.set()
 
