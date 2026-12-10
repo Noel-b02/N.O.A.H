@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from insightface.app import FaceAnalysis
 from pydantic import BaseModel
 
@@ -377,6 +377,47 @@ async def status():
     # which shouldn't consume/clear the event queue as a side effect.
     with _state_lock:
         return {"identity": _current_identity, "camera_ok": _camera_reachable}
+
+
+# A camera opened cold hands back dark, badly exposed frames until its auto
+# exposure settles; the scan loop doesn't care, but a picture someone looks
+# at does. These first frames are read and thrown away.
+SNAPSHOT_WARMUP_FRAMES = int(os.environ.get("VISION_SNAPSHOT_WARMUP_FRAMES", "10"))
+
+
+# One picture from the camera, only when asked ("take a picture", "what am I
+# holding?"). Nothing is kept here — the JPEG goes straight back to Noah.
+# Plain def, not async: FastAPI runs it in a worker thread, so the camera
+# wait doesn't hold up the other endpoints.
+@app.get("/snapshot")
+def snapshot():
+    # The scan loop only holds the camera for a moment; a live face scan holds
+    # it for its whole session, which is the one case this gives up on.
+    if not _camera_lock.acquire(timeout=5):
+        raise HTTPException(status_code=409, detail="The camera is busy with a face scan.")
+    try:
+        cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+        try:
+            if not cap.isOpened():
+                raise HTTPException(status_code=503, detail="The camera can't be opened (another app may be using it).")
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            frame = None
+            for _ in range(max(1, SNAPSHOT_WARMUP_FRAMES)):
+                ok, f = cap.read()
+                if ok:
+                    frame = f
+            if frame is None:
+                raise HTTPException(status_code=503, detail="The camera didn't return a picture.")
+        finally:
+            cap.release()
+    finally:
+        _camera_lock.release()
+    ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        raise HTTPException(status_code=500, detail="Couldn't encode the picture.")
+    print(f"[vision] Snapshot taken on request ({frame.shape[1]}x{frame.shape[0]})", flush=True)
+    return Response(content=jpeg.tobytes(), media_type="image/jpeg")
 
 
 @app.post("/enroll")

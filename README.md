@@ -75,8 +75,10 @@ to a third-party API by default.
 - **Vision** (off by default): point a webcam at Noah and he can notice when
   someone familiar — or unfamiliar — shows up, and say something about it.
   Enrollment is chat-driven: attach a photo and say "remember this face as
-  X." Runs entirely locally and CPU-only. See `VISION_SETUP.md`, especially
-  its Privacy section, before enabling.
+  X." Ask him to "take a picture" (also from Telegram) or "what am I
+  holding?" and he takes one photo, on request only, and shows or answers
+  from it. Runs entirely locally and CPU-only. See `VISION_SETUP.md`,
+  especially its Privacy section, before enabling.
 - **Telegram bot**: text or send voice notes to Noah from anywhere, not just
   the local web UI, and get text + voice-note replies back — the bridge
   reuses Noah's real chat handler, so it can do everything the web UI can.
