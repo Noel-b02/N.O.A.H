@@ -140,7 +140,7 @@ export type Intent = typeof INTENT_LABELS[number];
 
 export function intentPrompt(opts: { message: string; tools: string; previousReply?: string; hasImage?: boolean }): string {
   const { message, tools, previousReply, hasImage } = opts;
-  return `You sort messages for Noah, a voice assistant running on the user's PC. Noah has a camera with face recognition, a weather forecast, web search, a log of past conversations, 3D modelling in Fusion 360, and the tools listed below.
+  return `You sort messages for Noah, a voice assistant running on the user's PC. Noah has a camera with face recognition, a weather forecast, web search, a log of past conversations, image generation, 3D modelling in Fusion 360, and the tools listed below.
 
 Pick the ONE label that fits the message best:
 CAMERA - who or what Noah's camera sees right now, or whether it recognises them ("who do you see?", "can you see me?", "is anyone there?", "do you recognise who's here?")

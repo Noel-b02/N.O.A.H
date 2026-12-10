@@ -34,6 +34,13 @@ to a third-party API by default.
     and imports the resulting mesh — including an experimental multiview mode
     that sources front/side/back reference photos for better geometry. See
     `IMAGE_GEN_ROADMAP.md` for where this is headed next.
+- **Image generation**: "generate an image of a fox in the snow" makes a
+  picture locally with SDXL, shown in the chat with SAVE/DISCARD buttons.
+- **Image editing**: attach a photo and ask Noah to restyle it ("make this
+  look like a watercolor painting", "make it darker and moodier") via SDXL
+  img2img — broad restyling, not pixel-precise edits. Both fit an 8GB card
+  (about 6GB at peak, roughly a minute per image); the first use downloads
+  the SDXL weights (~14GB of disk).
 - **3D printing**: a generated model can be repaired/validated, sliced with
   Bambu Studio, and sent to a Bambu Lab printer over the local network —
   Noah asks for explicit confirmation before anything actually prints. See
