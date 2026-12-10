@@ -2017,6 +2017,9 @@
         // Keep an open Settings panel in step with changes made by chat.
         if (!settingsPanel.classList.contains('hidden')) loadServerSettings();
 
+        // "Scan my face" — show the camera with the outline to fit into.
+        if (data.faceScan?.started) openFaceScan();
+
         if (data.hasProposedChanges) {
           setCoreState('alert');
           showDiff(data.diff, data.commit);
@@ -2778,6 +2781,192 @@
         setCoreState('idle');
       }
     }
+  </script>
+
+  <!-- Live face scan ("scan my face"): the camera feed from the vision
+       service with a head-shaped outline to fit your face into, so every
+       sample is taken at the same distance and position. -->
+  <div id="face-scan" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/80 backdrop-blur-sm">
+    <div class="w-[min(92vw,760px)] bg-slate-950 border border-cyan-500/30 rounded-xl shadow-2xl shadow-cyan-500/10 p-5 flex flex-col gap-4">
+      <div class="flex items-center justify-between">
+        <h2 class="font-mono text-sm tracking-widest text-cyan-300">FACE SCAN — <span id="face-scan-name"></span></h2>
+        <span id="face-scan-count" class="font-mono text-xs text-slate-400"></span>
+      </div>
+      <div id="face-scan-view" class="relative w-full bg-black rounded-lg overflow-hidden" style="aspect-ratio: 4 / 3;">
+        <!-- Mirrored, like a mirror: move left and you move left on screen. -->
+        <img id="face-scan-video" alt="" class="absolute inset-0 w-full h-full object-cover" style="transform: scaleX(-1);" onerror="this.style.visibility='hidden'" onload="this.style.visibility=''">
+        <svg class="absolute inset-0 w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
+          <defs>
+            <mask id="face-scan-mask">
+              <rect x="0" y="0" width="100" height="100" fill="white"/>
+              <path id="face-scan-hole" fill="black"/>
+            </mask>
+          </defs>
+          <rect x="0" y="0" width="100" height="100" fill="rgba(2,6,23,0.55)" mask="url(#face-scan-mask)"/>
+          <path id="face-scan-outline" fill="none" stroke-width="3" vector-effect="non-scaling-stroke" stroke-dasharray="10 6"/>
+        </svg>
+        <div id="face-scan-feedback" class="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-slate-950/80 font-mono text-sm text-amber-300 whitespace-nowrap"></div>
+      </div>
+      <div class="h-1.5 bg-slate-800 rounded overflow-hidden"><div id="face-scan-progress" class="h-full bg-cyan-400 transition-all duration-300" style="width: 0%"></div></div>
+      <p id="face-scan-instruction" class="text-center text-lg text-slate-100"></p>
+      <div class="flex justify-center gap-3">
+        <button id="face-scan-save" class="hidden px-4 py-2 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-sm"></button>
+        <button id="face-scan-save-other" class="hidden px-4 py-2 rounded border border-cyan-600 hover:border-cyan-400 text-cyan-200 text-sm"></button>
+        <button id="face-scan-cancel" class="px-4 py-2 rounded border border-slate-600 hover:border-slate-400 text-slate-300 text-sm">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Drives the face-scan overlay: polls /api/vision/live/status, draws the
+    // outline where the vision service measures it, and speaks the
+    // directions (a new step at once; "move a little closer" only once it's
+    // stuck for a moment, so it isn't chattering).
+    (() => {
+      const el = id => document.getElementById(id);
+      const overlay = el('face-scan');
+      let pollTimer = null;
+      let lastInstruction = '';
+      let feedbackSince = 0;
+      let lastFeedback = '';
+      let lastSpokenFeedback = '';
+      let lastSpokeAt = 0;
+      let lastTaken = 0;
+      let closing = false;
+      let lookalike = null;
+      const QUIET_FEEDBACK = /^(Hold still|Good — hold it there|Got it|Starting the camera)/;
+
+      // Head outline in unit coordinates (wider at the crown, narrower at
+      // the chin), placed and scaled to the guide the service reports.
+      const HEAD = 'M 0 -1 C 0.78 -1 1 -0.55 1 -0.1 C 1 0.45 0.62 1 0 1 C -0.62 1 -1 0.45 -1 -0.1 C -1 -0.55 -0.78 -1 0 -1 Z';
+      function placeOutline(g) {
+        const t = `translate(${g.cx * 100} ${g.cy * 100}) scale(${g.rx * 100} ${g.ry * 100})`;
+        for (const id of ['face-scan-hole', 'face-scan-outline']) {
+          el(id).setAttribute('d', HEAD);
+          el(id).setAttribute('transform', t);
+        }
+      }
+
+      function say(text) {
+        lastSpokeAt = performance.now();
+        speakReply(text);
+      }
+
+      function render(s) {
+        el('face-scan-name').textContent = (s.name || '').toUpperCase();
+        el('face-scan-count').textContent = s.needed ? `${s.taken} / ${s.needed}` : '';
+        el('face-scan-progress').style.width = s.needed ? `${Math.round(100 * s.taken / s.needed)}%` : '0%';
+        el('face-scan-instruction').textContent = s.phase === 'confirm' ? `${s.instruction} ${s.feedback}` : (s.instruction || '');
+        el('face-scan-feedback').textContent = s.phase === 'capturing' || s.phase === 'starting' ? (s.feedback || '') : '';
+        el('face-scan-feedback').className = el('face-scan-feedback').className.replace(/text-\w+-300/, s.fit ? 'text-cyan-300' : 'text-amber-300');
+        if (s.aspect) el('face-scan-view').style.aspectRatio = String(s.aspect);
+        if (s.guide) placeOutline(s.guide);
+        const outline = el('face-scan-outline');
+        const justTook = s.taken > lastTaken;
+        lastTaken = s.taken || 0;
+        outline.setAttribute('stroke', justTook ? '#4ade80' : s.fit ? '#22d3ee' : '#fbbf24');
+        outline.setAttribute('stroke-dasharray', s.fit ? '' : '10 6');
+        // Lookalike found: save as the lookalike (usually right — someone
+        // else said "scan my face"), or under the scan's name anyway.
+        const confirming = s.phase === 'confirm';
+        el('face-scan-save').classList.toggle('hidden', !confirming);
+        el('face-scan-save-other').classList.toggle('hidden', !confirming);
+        if (confirming) {
+          lookalike = s.conflict ? s.conflict.name : s.name;
+          el('face-scan-save').textContent = `Save as ${lookalike}`;
+          el('face-scan-save-other').textContent = `It's ${s.name} — save anyway`;
+          el('face-scan-save-other').dataset.name = s.name;
+        }
+        el('face-scan-cancel').textContent = s.phase === 'confirm' ? "Don't save" : 'Cancel';
+      }
+
+      function speakGuidance(s) {
+        if (s.phase === 'confirm') {
+          const line = `${s.instruction} ${s.feedback}`;
+          if (line !== lastInstruction) { lastInstruction = line; say(line); }
+          return;
+        }
+        if (s.phase !== 'capturing') return;
+        const now = performance.now();
+        if (s.instruction !== lastInstruction) {
+          lastInstruction = s.instruction;
+          say(s.instruction);
+          return;
+        }
+        if (s.feedback !== lastFeedback) { lastFeedback = s.feedback; feedbackSince = now; return; }
+        if (!s.feedback || QUIET_FEEDBACK.test(s.feedback) || s.feedback === lastSpokenFeedback) return;
+        if (now - feedbackSince >= 1800 && now - lastSpokeAt >= 3500) {
+          lastSpokenFeedback = s.feedback;
+          say(s.feedback);
+        }
+      }
+
+      async function poll() {
+        if (closing) return;
+        let s;
+        try { s = await (await fetch('/api/vision/live/status')).json(); } catch { return; }
+        if (closing) return;
+        if (s.phase === 'none') return close();
+        render(s);
+        if (['done', 'cancelled', 'error'].includes(s.phase)) {
+          closing = true;
+          el('face-scan-instruction').textContent = s.message || '';
+          el('face-scan-feedback').textContent = '';
+          el('face-scan-video').removeAttribute('src');
+          if (s.announce && s.message) { appendMessage('assistant', s.message); say(s.message); }
+          setTimeout(close, s.phase === 'done' ? 2500 : 3500);
+          return;
+        }
+        speakGuidance(s);
+      }
+
+      window.openFaceScan = function (initialInstruction) {
+        if (!overlay.classList.contains('hidden')) return;
+        closing = false;
+        lastTaken = 0;
+        lastFeedback = lastSpokenFeedback = '';
+        // The chat reply already says what to do; don't repeat step one.
+        lastInstruction = initialInstruction || 'Look straight at the camera and hold still.';
+        el('face-scan-video').src = `/api/vision/live/stream?t=${Date.now()}`;
+        overlay.classList.remove('hidden');
+        overlay.classList.add('flex');
+        clearInterval(pollTimer);
+        pollTimer = setInterval(poll, 250);
+        poll();
+      };
+
+      function close() {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        el('face-scan-video').removeAttribute('src');
+        overlay.classList.add('hidden');
+        overlay.classList.remove('flex');
+      }
+
+      async function send(action, body) {
+        try {
+          await fetch(`/api/vision/live/${action}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body || {})
+          });
+        } catch { /* the next poll shows what happened */ }
+        poll();
+      }
+
+      el('face-scan-cancel').addEventListener('click', () => {
+        const confirming = !el('face-scan-save').classList.contains('hidden');
+        send(confirming ? 'confirm' : 'cancel', confirming ? { save: false } : {});
+      });
+      el('face-scan-save').addEventListener('click', () => send('confirm', { save: true, name: lookalike }));
+      el('face-scan-save-other').addEventListener('click', () => send('confirm', { save: true, name: el('face-scan-save-other').dataset.name }));
+      document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && !overlay.classList.contains('hidden')) el('face-scan-cancel').click();
+      });
+
+      // A scan still running after a page reload picks up where it was.
+      fetch('/api/vision/live/status').then(r => r.json()).then(s => { if (s.active) openFaceScan(); }).catch(() => {});
+    })();
   </script>
 </body>
 </html>
