@@ -11,7 +11,7 @@ import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSumm
 import { webSearch, WebSearchResult } from './search';
 import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
-import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, parseIntent, recallTopicPrompt, Intent } from "./backgroundPrompts";
+import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 
 dotenv.config();
@@ -277,6 +277,10 @@ const declinedMemorySuggestions = new Set<string>();
 // a "yes" next turn runs it. Never set at the same time as a memory
 // suggestion, since both are answered with a bare "yes".
 let pendingBenchmarkOffer: { models: string[]; createdAt: number } | null = null;
+// Noah offered to make a picture or 3D model ("Want me to make a 3D model of
+// a Spider-Man bust?") — kept so a "yes" really does it, like the benchmark
+// offer above. `request` is that request worded the way the pipelines expect.
+let pendingGenerationOffer: { request: string; createdAt: number } | null = null;
 
 let conversationHistory: string[] = loadHistory();
 // A restart in the middle of a conversation — tsx watch reloading after a
@@ -1293,6 +1297,45 @@ async function runModelComparison(modelA: string, modelB: string, prompt: string
   return Promise.all([runOne(modelA), runOne(modelB)]);
 }
 
+// --- Offers and claims to make a picture or 3D model ---
+// Pictures and 3D models only come from their own pipelines, which return
+// before the chat reply. So a chat reply that says one is being made ("I'm
+// starting the mesh generation now") is false, and an offer ("Would you
+// like me to make a 3D model of it?") goes nowhere unless it's remembered.
+const MADE_3D_WORDS = String.raw`(?:3d (?:models?|prints?|mesh(?:es)?|versions?)|mesh(?:es)?|\.?stl|bust|figurine|statue|sculpture)`;
+const MADE_IMAGE_WORDS = String.raw`(?:images?|pictures?|drawings?|illustrations?|paintings?|artwork|wallpapers?)`;
+const MAKE_VERBS = String.raw`(?:start(?:ing)?|generat(?:e|ing)|creat(?:e|ing)|mak(?:e|ing)|build(?:ing)?|render(?:ing)?|draw(?:ing)?|kick(?:ing)? off|work(?:ing)? on)`;
+const claimPattern = (things: string) => new RegExp(String.raw`\b(?:i'?m|i am|i'?ll|i will|let me|now)\s+(?:now\s+|going to\s+|just\s+|currently\s+|already\s+)?${MAKE_VERBS}\b[^.!?\n]{0,60}\b${things}\b`, "i");
+const offerPattern = (things: string) => new RegExp(String.raw`\b(?:would you like me to|do you want me to|want me to|shall i|should i|i can|i could)\b[^.?!\n]{0,80}\b${things}\b[^?\n]{0,120}\?`, "i");
+const GENERATION_CLAIM = { "3D": claimPattern(MADE_3D_WORDS), IMAGE: claimPattern(MADE_IMAGE_WORDS) };
+const GENERATION_OFFER = { "3D": offerPattern(MADE_3D_WORDS), IMAGE: offerPattern(MADE_IMAGE_WORDS) };
+
+// What a reply claims or offers to make, if anything. 3D wins a tie — "a 3D
+// model from a picture" is about the model.
+function generationInReply(reply: string): { kind: "3D" | "IMAGE"; claim: boolean } | null {
+  for (const kind of ["3D", "IMAGE"] as const) {
+    if (GENERATION_CLAIM[kind].test(reply)) return { kind, claim: true };
+  }
+  for (const kind of ["3D", "IMAGE"] as const) {
+    if (GENERATION_OFFER[kind].test(reply)) return { kind, claim: false };
+  }
+  return null;
+}
+
+// The request a "yes" will run, worded so the pipeline recognises it
+// ("make a 3D model of a Spider-Man bust"), or null if the 4B can't tell
+// what it was meant to be of.
+async function generationRequestFor(kind: "3D" | "IMAGE", reply: string): Promise<string | null> {
+  try {
+    const raw = await callOllamaModel(generationSubjectPrompt(kind, conversationHistory.slice(-6).join("\n"), reply), 20, CHAT_MODEL, 15000, 0);
+    const subject = raw.split("\n")[0].replace(/^["'\s]+|["'.\s]+$/g, "").trim();
+    if (!subject || /^none\b/i.test(subject) || subject.length > 80) return null;
+    return kind === "3D" ? `make a 3D model of ${subject}` : `generate a picture of ${subject}`;
+  } catch {
+    return null;
+  }
+}
+
 // --- Speed benchmark ("which is faster, gemma or qwen?") ---
 // Unlike runModelComparison (which compares answers, in parallel), this
 // measures real generation speed, so models run one at a time — running
@@ -1590,13 +1633,20 @@ function extractFusionSubject(message: string): string {
   const withoutUrl = message.replace(IMAGE_URL_PATTERN, "").trim();
   const withoutSize = withoutUrl.replace(SIZE_CLAUSE_PATTERN, "").trim();
   const ofMatch = withoutSize.match(/\bof\s+(?:a|an|the)\s+(.+?)[\?\.!]*$/i) ?? withoutSize.match(/\bof\s+(.+?)[\?\.!]*$/i);
-  const raw = ofMatch ? ofMatch[1] : withoutSize.replace(/\b(create|make|generate|build|design)\b/gi, "").replace(/\b(a|an|the)\b/gi, "");
+  // Without "of", drop the request's own wording too: "generate me a
+  // Spider-Man bust" -> "Spider-Man bust", not "me Spider-Man bust".
+  const raw = ofMatch ? ofMatch[1] : withoutSize
+    .replace(/\b(create|make|generate|build|design|sculpt|print)\b/gi, "")
+    .replace(/\b(can|could|would|will) you\b|\b(please|for me|me|us|noah)\b/gi, "")
+    .replace(/\b(a|an|the)\b/gi, "")
+    .replace(/\s{2,}/g, " ");
   // The "of ..." match is greedy to end-of-string, so it swallows trailing
   // trigger phrases too (e.g. "of a fox in fusion 360" -> "fox in fusion
   // 360") — strip those out regardless of which branch produced the string.
   const cleaned = raw
     .replace(/\b(3d models?|3d shapes?|cad models?|in fusion(?: ?360)?)\b/gi, "")
-    .replace(/[:,.\s]+$/, "")
+    .replace(/[,\s]+please\b/gi, "")
+    .replace(/[:,.!?\s]+$/, "")
     .trim();
   // A supplied URL leaves only a filler word behind (e.g. "this", "that") —
   // swap in something readable for the reply text instead.
@@ -1622,6 +1672,14 @@ const FUSION_TRIGGER_PATTERN = /\b(create|make|generate|build|design|remove|dele
 // Top-level (not handler-local, unlike most other trigger patterns) since
 // extractImageGenPrompt below and isStickySearchFollowup both need it.
 const IMAGE_GEN_TRIGGER_PATTERN = /\b(create|make|generate|draw|paint|design)\b.{0,40}\b(image|picture|photo|illustration|artwork|drawing|painting|wallpaper)\b/i;
+
+// "Generate me a Spider-Man bust" — a printable object is a 3D model even
+// without the words "3D model" (seen live: it fell through to chat, which
+// then claimed to be making one). Not when it's a picture of one.
+const FUSION_OBJECT_PATTERN = /\b(create|make|generate|build|design|sculpt|print)\b.{0,40}\b(bust|statue|statuette|figurine|sculpture|miniature|action figure)s?\b/i;
+function fusionTriggered(message: string): boolean {
+  return FUSION_TRIGGER_PATTERN.test(message) || (FUSION_OBJECT_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message));
+}
 
 // Restyling an attached photo via SDXL img2img — "make this look like a
 // watercolor painting", "turn this into anime style", "make it darker and
@@ -3976,13 +4034,16 @@ app.post('/api/vision/live/:action', async (req, res) => {
 
 // API: Send chat prompt to the assistant
 app.post('/api/chat', async (req, res) => {
-  const { message, attachedImage, openModelId, currentDocumentId, channel } = req.body as {
+  const { message: requestMessage, attachedImage, openModelId, currentDocumentId, channel } = req.body as {
     message: string;
     attachedImage?: { base64: string; mimeType: string } | null;
     openModelId?: string | null;
     currentDocumentId?: string | null;
     channel?: "telegram";
   };
+  // `let` only so a "yes" to Noah's offer to make something can stand in for
+  // the request it accepts (see pendingGenerationOffer).
+  let message = requestMessage;
   // Tags conversationHistory/archive entries by origin so a later recall can
   // be scoped to "on telegram" specifically (see CHANNEL_TRIGGER_PATTERN
   // below). Deliberately a plain string suffix, not a structured field, to
@@ -4132,6 +4193,17 @@ app.post('/api/chat', async (req, res) => {
       } finally {
         requestInFlight = false;
       }
+    }
+  }
+
+  // "Yes" to Noah's offer to make a picture or 3D model: carry on exactly as
+  // if the user had asked for it in so many words, so the real pipeline runs.
+  if (pendingGenerationOffer) {
+    const offer = pendingGenerationOffer;
+    pendingGenerationOffer = null;
+    if (Date.now() - offer.createdAt <= PENDING_MEMORY_EXPIRY_MS && MEMORY_YES_PATTERN.test(message) && !hasAttachedImage) {
+      console.log(`[offer] "${message}" accepts Noah's offer — running: ${offer.request}`);
+      message = offer.request;
     }
   }
 
@@ -4525,7 +4597,7 @@ app.post('/api/chat', async (req, res) => {
   // status or weather question is something new), and only if the 4B says
   // it carries on from the recall question. A new subject drops the old
   // conversation, same as sticky search results below.
-  const couldBeStickyRecallFollowup = !wantsModification && !isRecallQuery && !wantsCameraSnapshot && !wantsCameraLook && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickyRecallTurnsRemaining > 0;
+  const couldBeStickyRecallFollowup = !wantsModification && !isRecallQuery && !wantsCameraSnapshot && !wantsCameraLook && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !fusionTriggered(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickyRecallTurnsRemaining > 0;
   const isStickyRecallFollowup = couldBeStickyRecallFollowup && (!intent || ((intent === "CHAT" || intent === "BIG") && await isRelatedToLastRecall(message)));
   if (intent && stickyRecallTurnsRemaining > 0 && !isRecallQuery && !isStickyRecallFollowup) {
     stickyRecallContext = "";
@@ -4600,7 +4672,7 @@ app.post('/api/chat', async (req, res) => {
   // are tested directly (not via looksLikeFusionRequest/looksLikeImageGenRequest,
   // which aren't computed yet) for the same TDZ-ordering reason
   // looksLikeImageEditRequest carries its own self-contained exclusion above.
-  const couldBeStickySearchFollowup = !wantsModification && !isRecallQuery && !wantsCameraSnapshot && !wantsCameraLook && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !looksLikeWeatherQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !FUSION_TRIGGER_PATTERN.test(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickySearchTurnsRemaining > 0;
+  const couldBeStickySearchFollowup = !wantsModification && !isRecallQuery && !wantsCameraSnapshot && !wantsCameraLook && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !looksLikeWeatherQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeImageEditRequest && !fusionTriggered(message) && !IMAGE_GEN_TRIGGER_PATTERN.test(message) && stickySearchTurnsRemaining > 0;
   // Only actually a follow-up if it's about what was searched. A new
   // subject drops the old results altogether, so it (and later messages)
   // get normal handling — including a fresh search if needed.
@@ -4611,7 +4683,7 @@ app.post('/api/chat', async (req, res) => {
     stickySearchTopic = "";
   }
 
-  const looksLikeFusionRequest = !looksLikeMeshEditRequest && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !isStickySearchFollowup && intentAllows(["3D", "IMAGE"], FUSION_TRIGGER_PATTERN.test(message));
+  const looksLikeFusionRequest = !looksLikeMeshEditRequest && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !isStickySearchFollowup && intentAllows(["3D", "IMAGE"], fusionTriggered(message));
 
   // A Fusion request either describes explicit parametric geometry (shape
   // words, dimensions) — handled by the existing code-generation path — or
@@ -4915,6 +4987,9 @@ app.post('/api/chat', async (req, res) => {
     // Seen live: "Got it — I'll switch off Gemma 12b" (he can't), "I just
     // checked the latest data" (no search happened).
     `Only say you have done something — searched, checked a website or the latest data, read a file, switched or turned off a model, changed anything — if it actually happened and its result is shown in this prompt. Never claim or promise an action you can't do in this reply; if the user tells you about a change they made (a new model, an upgrade), just acknowledge it.\n\n` +
+    // Seen live: "I can't generate images directly" (he can), then "I'm
+    // starting the mesh generation now" when nothing had started.
+    `You can generate pictures and make 3D models, but only through your own tools, which start by themselves when the user asks plainly ("generate a picture of X", "make a 3D model of X") — they didn't start for this message, and nothing you write here can start them. So never say you are making, generating or starting one. If the user seems to want one, ask instead, naming it: "Want me to make a 3D model of X?" — a yes will start it.\n\n` +
     // Seen live: "they're fixed by the platform", "I don't have visibility
     // into my system instructions" — both false.
     `The user built you and can change your instructions, personality, code and models whenever they like. This prompt is your system instructions: if they ask what it says (including the rules about web search, tools or files), explain those parts in your own words. Never claim you can't see them or that they're fixed by a platform. When describing them, never write out a [SEARCH: ...] or [MCP_TOOL: ...] tag with its square brackets — writing a tag runs it; describe it instead, e.g. "I reply with a SEARCH tag and a query".\n\n` +
@@ -6416,6 +6491,26 @@ Now generate code for this request: "${message}"`;
       console.warn("MODIFICATION REQUEST PRODUCED NO PROPOSAL — model replied without drafting a change:", aiResponse);
     }
 
+    // A picture or 3D model can't have been made on this turn (those
+    // pipelines return earlier). A reply that says one is being made becomes
+    // an honest offer; an offer is remembered so "yes" really makes it.
+    const madeInReply = !wantsModification && !hasAnyProposal && !isPureJsonResponse ? generationInReply(aiResponse) : null;
+    if (madeInReply) {
+      const request = await generationRequestFor(madeInReply.kind, aiResponse);
+      if (request) {
+        pendingGenerationOffer = { request, createdAt: Date.now() };
+        console.log(`[offer] Noah ${madeInReply.claim ? "claimed" : "offered"} to make something — a yes will run: ${request}`);
+      }
+      if (madeInReply.claim) {
+        console.log("MODEL CLAIMED A PICTURE/3D MODEL WAS BEING MADE — nothing was. Raw response was:", aiResponse);
+        if (canStream) streamWrite({ type: "reset", status: "One moment..." });
+        const what = request ? request.replace(/^(make|generate) /, "") : null;
+        aiResponse = what
+          ? `I haven't started that yet. Want me to ${madeInReply.kind === "3D" ? "make" : "generate"} ${what}?`
+          : `I haven't actually started anything. Tell me what you'd like — for example "make a 3D model of a fox" or "generate a picture of a fox" — and I'll make it.`;
+      }
+    }
+
     // Noticed a lasting personal detail in a normal chat message? Ask before
     // remembering it (answered by the MEMORY_YES/NO check at the top of
     // this handler). Skipped for explicit "remember ..." requests (those go
@@ -6424,7 +6519,7 @@ Now generate code for this request: "${message}"`;
     // reaches here (plain chat, search/recall follow-ups, document
     // questions) — action requests like Fusion/image generation return
     // earlier and never get this far.
-    if (!wantsModification && !hasAnyProposal && !isPureJsonResponse && !pendingPrintJob && aiResponse.trim() && !/\[(SEARCH|MCP_TOOL):/.test(aiResponse)) {
+    if (!wantsModification && !hasAnyProposal && !isPureJsonResponse && !pendingPrintJob && !pendingGenerationOffer && aiResponse.trim() && !/\[(SEARCH|MCP_TOOL):/.test(aiResponse)) {
       const suggestion = await suggestMemoryFact(message);
       if (suggestion) {
         pendingMemorySuggestion = suggestion;

@@ -166,6 +166,16 @@ ${previousReply ? `Noah's last reply: ${JSON.stringify(previousReply)}\n` : ""}$
 Reply with exactly one label from the list above.`;
 }
 
+// Noah offered (or claimed) to make a picture or 3D model in a chat reply;
+// what of? "a Spider-Man bust" -> rewritten as "make a 3D model of a
+// Spider-Man bust" so a "yes" runs the real pipeline. NONE if unclear.
+export function generationSubjectPrompt(kind: "3D" | "IMAGE", conversation: string, reply: string): string {
+  return `In this conversation, Noah (an assistant) has just offered to make ${kind === "3D" ? "a 3D model" : "a picture"}. What should it be of? Reply with only a short description of the subject, the way the user would say it — like "a Spider-Man bust" or "a fox in the snow" — and nothing else. If it isn't clear, reply NONE.
+
+${conversation}
+Noah: ${JSON.stringify(reply)}`;
+}
+
 // The label in a reply ("3D", "WEATHER."), or null if there isn't one.
 export function parseIntent(raw: string): Intent | null {
   const m = raw.toUpperCase().match(new RegExp(`\\b(${INTENT_LABELS.join("|")})\\b`));
