@@ -108,6 +108,24 @@ export function compareQuestionPrompt(message: string): string {
 // small chat model or needs the bigger one. tools = short summary of the
 // connected MCP tools ("" if none); previousReply lets "yes, do it" after an
 // offer to use a tool count as tool work.
+// Messages containing words like "update", "change", "save" or "remember"
+// used to be treated as a request for Noah to change himself on the word
+// alone — including "I'm not asking you to update anything" and "I could
+// just update your instructions". This asks the chat model whether the user
+// actually wants that, right now, given the conversation. Checked with
+// distill/modcheck.ts.
+export function modificationIntentPrompt(opts: { message: string; previousReply?: string }): string {
+  const { message, previousReply } = opts;
+  return `You check messages sent to Noah, a voice assistant. Noah can change himself: his personality, tone, name and instructions, and the facts he remembers about the user. That only happens when the user actually asks for it.
+
+Reply YES only if the user is asking Noah, in this message, to make such a change now: change, update, rewrite or edit his personality, behaviour, name or instructions, or remember, save or store a fact about the user.
+Reply NO if the message: only talks about changes or updates (past ones, possible ones, or ones the user might make themselves); says they are NOT asking for a change; asks to see or explain Noah's instructions or how he works; asks to change, edit, save or update something else (their code, a file, a document, a picture, a 3D model, a device setting); asks whether Noah remembers something; or is anything else.
+
+${previousReply ? `Noah's last reply: ${JSON.stringify(previousReply)}\n` : ""}User message: ${JSON.stringify(message)}
+
+Reply with exactly one word: YES or NO.`;
+}
+
 export function routePrompt(opts: { message: string; tools: string; previousReply?: string }): string {
   const { message, tools, previousReply } = opts;
   return `You route messages for a voice assistant. A small, fast model handles everyday chat; a bigger model handles anything that needs tools or careful thinking.
