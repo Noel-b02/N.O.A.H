@@ -1,9 +1,14 @@
 # N.O.A.H.
 
+[![Edition](https://img.shields.io/badge/edition-8GB-blue)](https://github.com/Noel-b02/N.O.A.H/releases/tag/noah-8gb-edition)
+[![16GB Edition](https://img.shields.io/badge/16GB%20edition-available-lightgrey)](https://github.com/Noel-b02/N.O.A.H/releases/tag/noah-16gb-edition)
+[![Releases](https://img.shields.io/badge/releases-view-lightgrey)](https://github.com/Noel-b02/N.O.A.H/releases)
+
 **Edition: 8GB** — built and tuned to run within an 8GB VRAM budget (shape-
 only mesh generation, GPU-exclusive locking between Ollama and generation
-tasks). A 16GB edition is planned once hardware allows for the full
-texture+paint pipeline and more — see `IMAGE_GEN_ROADMAP.md`.
+tasks). The 16GB edition, on `master`, adds the full texture+paint
+pipeline, novel-view synthesis and pose-guided generation — see
+`IMAGE_GEN_ROADMAP.md`.
 
 **N.O.A.H.** (Noel's Operational AI Helper) is a local-first AI agent — not
 a chatbot wrapped around an API call. It combines conversational AI,
