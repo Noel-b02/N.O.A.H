@@ -7,6 +7,7 @@ import { randomUUID } from 'crypto';
 import { startTelegramBot } from './telegram';
 import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSummary, callMcpTool, hasMcpTools } from './mcp';
 import { webSearch, WebSearchResult } from './search';
+import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
@@ -190,7 +191,19 @@ async function isRelatedToLastSearch(message: string): Promise<boolean> {
 }
 
 let conversationHistory: string[] = loadHistory();
-archiveSession("startup", previousSessionEndedAt);
+// A restart in the middle of a conversation — tsx watch reloading after a
+// code change, an approved self-modification, a crash — used to archive it
+// and start Noah from a blank slate (6 times in one day, seen live: "try
+// again" right after one got "I'll try again to generate the 3D model of
+// Spider-Man", pulled from an old archive). If the conversation was active
+// recently, carry on with it; a proper quit still archives it on the way
+// out (shutdown() below), and an older leftover is archived as before.
+const RESUME_CONVERSATION_WITHIN_MS = 30 * 60 * 1000;
+if (conversationHistory.length > 0 && Date.now() - previousSessionEndedAt.getTime() < RESUME_CONVERSATION_WITHIN_MS) {
+  console.log(`Continuing the current conversation (${conversationHistory.length} messages, last active ${previousSessionEndedAt.toLocaleTimeString()}) — restarted mid-conversation.`);
+} else {
+  archiveSession("startup", previousSessionEndedAt);
+}
 
 let requestInFlight = false;
 let pendingCommit: CommitInfo | null = null;
@@ -563,6 +576,21 @@ function loadMemory(): string {
     console.error("Failed to load memory:", err);
     return "{}";
   }
+}
+
+// Where "what's the weather tomorrow?" (no place named) is about: a place
+// Noah has learned from conversation (a remembered fact whose key mentions
+// a location/town/city/home), else NOAH_WEATHER_LOCATION from .env.
+function weatherHomeLocation(): string | null {
+  try {
+    const facts = JSON.parse(loadMemory())?.facts ?? {};
+    for (const [key, value] of Object.entries(facts)) {
+      if (/(location|town|city|home|lives|address)/i.test(key) && typeof value === "string" && value.trim()) return value.trim();
+    }
+  } catch {
+    // fall through to .env
+  }
+  return process.env.NOAH_WEATHER_LOCATION?.trim() || null;
 }
 
 // --- Picking up personal details in conversation (ask first) ---
@@ -3382,7 +3410,16 @@ app.post('/api/chat', async (req, res) => {
   const looksLikeHeadlinesQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && HEADLINES_TRIGGER_PATTERN.test(message);
 
   const SEARCH_TRIGGER_PATTERN = /\b(latest news|who won|release date|launch date|premiere date|when('s| is| does| will).{0,30}(come out|coming out|releas(e|ing)|drop(ping)?|launch(ing)?|premier(e|ing))|current (weather|price|score|exchange rate)|how much (is|does|would)|price of|what'?s the weather|weather (today|forecast|right now))\b/i;
-  const looksLikeSearchQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && SEARCH_TRIGGER_PATTERN.test(message);
+  // Weather gets real forecast numbers from Open-Meteo (weather.ts) instead
+  // of a web search, whose snippets never had the high/low/rain chance —
+  // every weather answer used to end in "check the Met Office link". These
+  // turns stay ordinary chat turns otherwise (the router picks the model,
+  // and Noah can still search if the forecast doesn't cover the question).
+  const WEATHER_TRIGGER_PATTERN = /\b(weather|forecast|temperatures?|how (hot|cold|warm)|(chance of|going to|gonna|will it|is it) rain|raining|rainy|snow(ing|y)?|windy|umbrella|sunny|frosty?|highs? and lows?)\b/i;
+  const looksLikeWeatherQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !hasAttachedImage &&
+    WEATHER_TRIGGER_PATTERN.test(message) && !/\b(gpu|cpu|graphics card|vram|computer|pc|laptop|model temp)/i.test(message);
+
+  const looksLikeSearchQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeWeatherQuery && SEARCH_TRIGGER_PATTERN.test(message);
 
   // A follow-up on an already-answered search or headlines request (e.g.
   // "give me the link to the sites you used", "which one said that") —
@@ -3396,7 +3433,7 @@ app.post('/api/chat', async (req, res) => {
   // FUSION_TRIGGER_PATTERN is tested directly (not via
   // looksLikeFusionRequest, which isn't computed yet) for the same
   // TDZ-ordering reason it's now a top-level const.
-  const couldBeStickySearchFollowup = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !FUSION_TRIGGER_PATTERN.test(message) && stickySearchTurnsRemaining > 0;
+  const couldBeStickySearchFollowup = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !looksLikeWeatherQuery && !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !FUSION_TRIGGER_PATTERN.test(message) && stickySearchTurnsRemaining > 0;
   // Only actually a follow-up if it's about what was searched. A new
   // subject drops the old results altogether, so it (and later messages)
   // get normal handling — including a fresh search if needed.
@@ -3627,12 +3664,20 @@ app.post('/api/chat', async (req, res) => {
   // running a real, useless web search for it) instead of the correct
   // [MCP_TOOL: ...] — the two conventions need to be told apart explicitly,
   // not left for the model to infer from context alone.
-  const searchInstructions = isPlainChatTurn ? `
+  // Also given on turns that already have search results (a search-trigger
+  // message, or a follow-up to one): seen live, when those results didn't
+  // have what was asked ("the high and low tomorrow"), Noah could only say
+  // "let me search for that now" — he had no way to actually search, so he
+  // promised it turn after turn and never did. The follow-up call after a
+  // search has these instructions taken out again, so this can't loop.
+  const searchAllowed = isPlainChatTurn || isStickySearchFollowup || looksLikeSearchQuery;
+  const searchInstructions = searchAllowed ? `
   If answering requires current or real-world information you don't already know — release dates, sports results, news, prices, "when does X come out", "who won Y" — do not guess or make something up. Instead, respond with EXACTLY this and nothing else, no other words:
 
   [SEARCH: concise web search query]
 
-  Only use this when you genuinely need up-to-date or factual information you're not confident about. Do not use it for questions about past conversations, your own personality/settings, or anything you already know.${hasMcpTools() ? " Never use this for local files or anything covered by the tools listed below — a web search cannot read local files or reach local tools; use [MCP_TOOL: ...] for those instead." : ""}
+  Only use this when you genuinely need up-to-date or factual information you're not confident about. Do not use it for questions about past conversations, anything you already know, or yourself — your instructions, personality, settings, models or how you work are all answered from this prompt, never from the web.${hasMcpTools() ? " Never use this for local files or anything covered by the tools listed below — a web search cannot read local files or reach local tools; use [MCP_TOOL: ...] for those instead." : ""}${isStickySearchFollowup || looksLikeSearchQuery ? " If the search results shown above don't answer the question, search again with a better query using that tag." : ""}
+  Never say you are going to search or check something, and never ask whether you should — if a search is needed, reply with the tag right now; otherwise answer with what you have.
   ` : "";
 
   // Empty when no MCP servers are configured/connected (getMcpToolsDescription
@@ -3664,8 +3709,27 @@ app.post('/api/chat', async (req, res) => {
     // parseSettingsRequest), so any that do were missed — don't fake them.
     // Without this the model quoted made-up tokens/sec figures and offered a
     // test it then said it couldn't run.
-    `You can measure the real speed of the AI models installed on this PC. If the user asks how fast models are or which is faster, don't quote speed numbers from memory — offer to benchmark them, e.g. "Want me to benchmark gemma4:12b and qwen3.5:9b now?" (a yes runs it). The benchmark only measures speed. You cannot run reasoning, accuracy or quality tests — for answer quality, suggest the user say "compare gemma4:12b and qwen3.5:9b on: <a question>" to see both models answer it side by side.\n\n` +
-    `Never say you have changed a setting (your voice, speaking speed, camera, microphone, speaker, spoken replies). If asked to change one, say you didn't catch which setting to change and suggest phrasing it like "turn the camera off" or "talk faster", or using the SETTINGS panel.\n\n` +
+    // Was "offer to benchmark them" with no limit — Noah then tacked "Want
+    // me to benchmark it?" onto nearly every mention of a model (4 times in
+    // one day, unasked).
+    `You can measure the real speed of the AI models installed on this PC. Only when the user asks how fast models are or which is faster: don't quote speed numbers from memory — offer to benchmark them, e.g. "Want me to benchmark gemma4:12b and qwen3.5:9b now?" (a yes runs it). Don't offer a benchmark otherwise — not just because a model was mentioned, changed or upgraded. The benchmark only measures speed. You cannot run reasoning, accuracy or quality tests — for answer quality, suggest the user say "compare gemma4:12b and qwen3.5:9b on: <a question>" to see both models answer it side by side.\n\n` +
+    // "Only if the user is asking you to change" — seen live: "I upgraded
+    // your speech today, it should be quicker now" got "I didn't catch which
+    // setting to change".
+    // The "didn't catch it" advice is only included when the message looks
+    // like a settings request the parser couldn't make sense of — given on
+    // every turn, the 4B applied it to plain remarks too, even with "only if
+    // they're asking" spelled out.
+    `Never say you have changed a setting (your voice, speaking speed, camera, microphone, speaker, spoken replies).` +
+    (SETTINGS_TOPIC_PATTERN.test(message) && SETTINGS_REQUEST_PATTERN.test(message)
+      ? ` If the user is asking you to change one of these, say you didn't catch which setting to change and suggest phrasing it like "turn the camera off" or "talk faster", or using the SETTINGS panel.`
+      : "") + `\n\n` +
+    // Seen live: "Got it — I'll switch off Gemma 12b" (he can't), "I just
+    // checked the latest data" (no search happened).
+    `Only say you have done something — searched, checked a website or the latest data, read a file, switched or turned off a model, changed anything — if it actually happened and its result is shown in this prompt. Never claim or promise an action you can't do in this reply; if the user tells you about a change they made (a new model, an upgrade), just acknowledge it.\n\n` +
+    // Seen live: "they're fixed by the platform", "I don't have visibility
+    // into my system instructions" — both false.
+    `The user built you and can change your instructions, personality, code and models whenever they like. This prompt is your system instructions: if they ask what it says (including the rules about web search, tools or files), explain those parts in your own words. Never claim you can't see them or that they're fixed by a platform. When describing them, never write out a [SEARCH: ...] or [MCP_TOOL: ...] tag with its square brackets — writing a tag runs it; describe it instead, e.g. "I reply with a SEARCH tag and a query".\n\n` +
 
     modificationInstructions +
     searchInstructions +
@@ -4581,6 +4645,24 @@ Now generate code for this request: "${message}"`;
       stickySearchContext = recallContext;
       stickySearchTurnsRemaining = STICKY_RECALL_FOLLOWUP_TURNS;
       stickySearchTopic = `The user asked for today's news headlines (${JSON.stringify(message)}).`;
+    } else if (looksLikeWeatherQuery) {
+      const place = placeFromMessage(message) ?? weatherHomeLocation();
+      const report = place ? await getWeatherReport(place) : null;
+      console.log(`[weather] ${place ? `forecast for "${place}": ${report ? report.place : "not found / unavailable"}` : "no place named and no home location known"}`);
+      if (report) {
+        recallContext = `--- WEATHER FORECAST FOR ${report.place.toUpperCase()} (live from Open-Meteo) ---\n${report.text}\n--- END WEATHER FORECAST ---\n` +
+          `This is real, current forecast data — answer from it, don't say you can't check the weather or send the user to a website. ` +
+          `For the day or time asked about, give the high and low, the chance of rain, and anything notable (heavy rain, strong wind or gusts, frost). ` +
+          `Keep it short and natural to say out loud, e.g. "Tomorrow in Belfast it'll be overcast, with a high of 8 and a low of 5, and only a 2% chance of rain." ` +
+          `Give more detail (hourly, other days) only if asked.\n\n`;
+        stickySearchContext = recallContext;
+        stickySearchTurnsRemaining = STICKY_RECALL_FOLLOWUP_TURNS;
+        stickySearchTopic = `The user asked about the weather (${JSON.stringify(message)}); a forecast for ${report.place} was fetched.`;
+      } else if (!place) {
+        recallContext = `--- NOTE: The user asked about the weather but didn't say where, and you don't know where they live. Ask which town or city they mean. ---\n\n`;
+      } else {
+        recallContext = `--- NOTE: The weather forecast for "${place}" couldn't be fetched (place not found, or the forecast service is unreachable). Say so briefly; if they named a place, ask them to check the spelling. ---\n\n`;
+      }
     } else if (looksLikeSearchQuery) {
       // Searching with the raw message tanks result quality — conversational
       // filler ("Hey Noah, I should have granted you...") dilutes relevance
@@ -4711,18 +4793,30 @@ Now generate code for this request: "${message}"`;
 
     const searchMatch = !mcpToolMatch ? aiResponse.match(SEARCH_TAG_PATTERN) : null;
     const soundsUncertain = !mcpToolMatch && isPlainChatTurn && !searchMatch && UNCERTAINTY_PATTERN.test(aiResponse);
+    // "Let me search for that data now." / "I'm checking the Met Office
+    // source..." / "Would you like me to try searching...?" with no tag —
+    // seen live several turns running, with the search never happening. The
+    // prompt now says to use the tag instead; if the model still announces
+    // or offers a search, do it rather than leave the promise hanging.
+    const PROMISED_SEARCH_PATTERN = /\b(?:let me|i'?ll|i will|i'?m going to|i'?m|i am|would you like me to|do you want me to|want me to|shall i|should i)\s+(?:quickly\s+|now\s+|go and\s+|try\s+(?:and\s+)?)?(?:search(?:ing)?|look(?:ing)?\s+(?:it\s+|that\s+|this\s+)?up|look(?:ing)?\s+(?:online|into (?:it|that|this))|check(?:ing)?\s+(?:online|the\s+(?:web|internet|met office|bbc|forecast|latest|sources?|websites?|sites?|links?))|do(?:ing)?\s+a\s+(?:web\s+|quick\s+)?search|run(?:ning)?\s+a\s+(?:web\s+|quick\s+)?search)\b/i;
+    const promisedSearch = !mcpToolMatch && !searchMatch && !soundsUncertain && searchAllowed && PROMISED_SEARCH_PATTERN.test(aiResponse);
 
-    if (searchMatch || soundsUncertain) {
+    if (searchMatch || soundsUncertain || promisedSearch) {
       // Whatever was streamed (nothing for a tag; the unsure answer for
-      // soundsUncertain) is replaced by the answer from the search results.
+      // soundsUncertain; "let me search" for promisedSearch) is replaced by
+      // the answer from the search results.
       if (canStream) streamWrite({ type: "reset", status: "Searching the web..." });
       let searchQuery: string;
       if (searchMatch) {
         searchQuery = searchMatch[1].trim();
         console.log("WEB SEARCH REQUESTED (via tag):", searchQuery);
       } else {
-        console.log("MODEL SOUNDED UNCERTAIN — retrying with search. Raw response was:", aiResponse);
-        const queryExtractionPrompt = searchQueryPrompt(message);
+        console.log(promisedSearch
+          ? "MODEL PROMISED A SEARCH WITHOUT DOING IT — searching now. Raw response was:"
+          : "MODEL SOUNDED UNCERTAIN — retrying with search. Raw response was:", aiResponse);
+        // The message alone can be "yes please" or "check the Met Office";
+        // the reply says what was going to be searched for.
+        const queryExtractionPrompt = searchQueryPrompt(promisedSearch ? `${message} (context — the assistant had just said: ${aiResponse.slice(0, 300)})` : message);
         const rawQuery = await callOllama(queryExtractionPrompt, 30, false, undefined, CHAT_MODEL);
         searchQuery = rawQuery.replace(/["'\n]+/g, " ").trim() || message;
         console.log("EXTRACTED QUERY:", searchQuery);
