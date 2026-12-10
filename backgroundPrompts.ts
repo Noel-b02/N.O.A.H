@@ -103,3 +103,20 @@ export function searchQueryPrompt(message: string): string {
 export function compareQuestionPrompt(message: string): string {
   return `Extract just the actual question or task the user wants both models to answer, stripped of any "compare X and Y" framing. Reply with ONLY that question/task text and nothing else.\n\nRequest: "${message}"`;
 }
+
+// Decides whether a turn Noah's rules didn't already route can stay on the
+// small chat model or needs the bigger one. tools = short summary of the
+// connected MCP tools ("" if none); previousReply lets "yes, do it" after an
+// offer to use a tool count as tool work.
+export function routePrompt(opts: { message: string; tools: string; previousReply?: string }): string {
+  const { message, tools, previousReply } = opts;
+  return `You route messages for a voice assistant. A small, fast model handles everyday chat; a bigger model handles anything that needs tools or careful thinking.
+
+Reply BIG if the message: asks to read, write, list, find or change files, or anything else only the tools below can do (including agreeing to an offer to do that); asks for code, debugging or other technical work; or needs multi-step reasoning, maths, planning or a long, careful answer.
+Reply SMALL for: greetings, small talk, feelings, opinions, jokes, simple questions and quick facts, and short replies in a casual chat.
+
+${tools ? `Tools the assistant has: ${tools}` : "The assistant has no extra tools connected."}
+${previousReply ? `The assistant's last reply: ${JSON.stringify(previousReply)}\n` : ""}User message: ${JSON.stringify(message)}
+
+Reply with exactly one word: SMALL or BIG.`;
+}
