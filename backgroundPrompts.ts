@@ -87,8 +87,8 @@ Reply with JSON only, no other text. Either {"settings": false} or {"settings": 
 }
 
 // topic = what the earlier search was about, as recorded when it ran.
-export function searchFollowupPrompt(opts: { topic: string; message: string }): string {
-  return `A voice assistant recently searched the web to answer a question. Decide whether the user's new message continues that same topic (asking more about it, about its details or sources, or referring back to it with words like "that", "it", "they"), or starts a different subject.
+export function searchFollowupPrompt(opts: { topic: string; message: string; source?: string }): string {
+  return `A voice assistant recently ${opts.source ?? "searched the web"} to answer a question. Decide whether the user's new message continues that same topic (asking more about it, about its details or sources, or referring back to it with words like "that", "it", "they"), or starts a different subject.
 
 Earlier: ${opts.topic}
 New message: ${JSON.stringify(opts.message)}
@@ -124,6 +124,67 @@ Reply NO if the message: only talks about changes or updates (past ones, possibl
 ${previousReply ? `Noah's last reply: ${JSON.stringify(previousReply)}\n` : ""}User message: ${JSON.stringify(message)}
 
 Reply with exactly one word: YES or NO.`;
+}
+
+// What a message is about, decided by the chat model instead of keyword
+// lists (which missed any phrasing nobody had thought of — "who do you
+// see?" never reached the camera). One word back; also replaces
+// routePrompt's SMALL/BIG choice (CHAT = small model, BIG = bigger model).
+// Look-ups (CAMERA, WEATHER, NEWS, SEARCH, RECALL, STATUS, HARDWARE,
+// MODELS, FACES) are decided by this alone. Actions that change something
+// (FACES actions, IMAGE, 3D) still need their keywords too — this only
+// confirms them. SETTINGS/MEMORY have their own checks; they're here so
+// those messages aren't forced into another label.
+export const INTENT_LABELS = ["CAMERA", "FACES", "WEATHER", "NEWS", "SEARCH", "RECALL", "STATUS", "HARDWARE", "MODELS", "IMAGE", "3D", "SETTINGS", "MEMORY", "BIG", "CHAT"] as const;
+export type Intent = typeof INTENT_LABELS[number];
+
+export function intentPrompt(opts: { message: string; tools: string; previousReply?: string; hasImage?: boolean }): string {
+  const { message, tools, previousReply, hasImage } = opts;
+  return `You sort messages for Noah, a voice assistant running on the user's PC. Noah has a camera with face recognition, a weather forecast, web search, a log of past conversations, 3D modelling in Fusion 360, and the tools listed below.
+
+Pick the ONE label that fits the message best:
+CAMERA - who or what Noah's camera sees right now, or whether it recognises them ("who do you see?", "can you see me?", "is anyone there?", "do you recognise who's here?")
+FACES - Noah's list of known faces: who it knows, learning, remembering or scanning a person's face for recognition ("scan my face", "remember Sarah's face"), naming a person who just appeared, forgetting a face
+WEATHER - weather, temperature or forecast, anywhere
+NEWS - today's headlines or what's in the news generally
+SEARCH - needs up-to-date facts from the internet: results, scores, prices, release dates, recent events, opening times, anything that changes over time
+RECALL - what was said in earlier conversations with Noah ("what did we talk about yesterday?", "what did I tell you about my job?")
+STATUS - whether Noah's own services are working ("is everything up?", "why is core integrity low?")
+HARDWARE - the user's PC hardware: GPU, graphics card, VRAM
+MODELS - which AI models the user's PC can run, or recommending one
+IMAGE - create, draw or edit a picture
+3D - 3D models, Fusion 360, meshes, changing a 3D model, 3D printing, 3D scanning
+SETTINGS - change Noah's own settings: voice, speaking speed, microphone, speaker, camera on or off
+MEMORY - asks Noah to remember a fact about the user, or to change his name, personality or instructions (not faces)
+BIG - anything else that needs one of Noah's tools (listed below), files, code, debugging, maths or sums, planning, or a long careful answer (including agreeing to an offer to do one of those)
+CHAT - anything else: greetings, small talk, feelings, opinions, jokes, simple questions, and facts that never change (capital cities, definitions)
+
+Talking about a topic is not asking for it: "the camera on my phone broke", "I'll check the weather later" and "you've changed a lot" are CHAT.
+${tools ? `Noah's tools (using one = BIG): ${tools}` : "No extra tools are connected."}
+${previousReply ? `Noah's last reply: ${JSON.stringify(previousReply)}\n` : ""}${hasImage ? "The user attached a photo.\n" : ""}User message: ${JSON.stringify(message)}
+
+Reply with exactly one label from the list above.`;
+}
+
+// The label in a reply ("3D", "WEATHER."), or null if there isn't one.
+export function parseIntent(raw: string): Intent | null {
+  const m = raw.toUpperCase().match(new RegExp(`\\b(${INTENT_LABELS.join("|")})\\b`));
+  return m ? m[1] as Intent : null;
+}
+
+// "Did I mention Amy's visit before?" -> "Amy": the one word to look for in
+// old conversations. Matched as plain text, so one specific word (a name
+// or a noun, singular) finds far more than a whole phrase would.
+export function recallTopicPrompt(message: string): string {
+  return `The user is asking what was said in earlier conversations. Give the ONE most specific word to search the old conversations for: a name or a noun, singular, no dates or time words. If the question is about everything that was said (no particular subject), reply NONE.
+
+"what did I tell you about my job last week?" -> job
+"did I mention Amy's visit before?" -> Amy
+"have we ever talked about pineapples?" -> pineapple
+"what did we talk about yesterday?" -> NONE
+
+User message: ${JSON.stringify(message)}
+Reply with just the word, or NONE.`;
 }
 
 export function routePrompt(opts: { message: string; tools: string; previousReply?: string }): string {
