@@ -137,7 +137,7 @@ const KEYWORDS: [Intent, RegExp[]][] = [
   ["NEWS", [pattern("HEADLINES_TRIGGER_PATTERN")]],
   ["WEATHER", [pattern("WEATHER_TRIGGER_PATTERN")]],
   ["SEARCH", [pattern("SEARCH_TRIGGER_PATTERN")]],
-  ["3D", [pattern("FUSION_TRIGGER_PATTERN"), pattern("MESH_SCALE_PATTERN")]],
+  ["3D", [pattern("FUSION_TRIGGER_PATTERN"), pattern("FUSION_OBJECT_PATTERN"), pattern("MESH_SCALE_PATTERN")]],
   ["IMAGE", [pattern("IMAGE_GEN_TRIGGER_PATTERN"), pattern("IMAGE_EDIT_TRIGGER_PATTERN")]],
 ];
 const keywordIntent = (m: string): Intent => KEYWORDS.find(([, ps]) => ps.some(p => p.test(m)))?.[0] ?? "CHAT";
