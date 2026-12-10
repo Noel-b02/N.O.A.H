@@ -41,6 +41,11 @@ interface McpToolInfo {
 // server doesn't require scanning the tool list.
 const mcpClients = new Map<string, Client>();
 let mcpTools: McpToolInfo[] = [];
+// serverName -> folders its tools can reach (from the filesystem server's
+// list_allowed_directories). Without this the model doesn't connect "my test
+// folder" to the tools — confirmed live: it web-searched instead, then asked
+// the user for a path.
+const mcpFolders = new Map<string, string[]>();
 
 function loadMcpServerConfigs(): McpServerConfig[] {
   try {
@@ -95,6 +100,20 @@ export async function startMcpServers(): Promise<void> {
       }
 
       console.log(`[mcp] Server "${config.name}" connected — ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || '(none)'}`);
+
+      if (tools.some(t => t.name === 'list_allowed_directories')) {
+        try {
+          const result = await client.callTool({ name: 'list_allowed_directories', arguments: {} });
+          const text = (result.content as { type: string; text?: string }[]).map(c => c.text ?? '').join('\n');
+          const folders = text.split(/\r?\n/).map(s => s.trim()).filter(s => /^([A-Za-z]:[\\/]|\/)/.test(s));
+          if (folders.length > 0) {
+            mcpFolders.set(config.name, folders);
+            console.log(`[mcp] "${config.name}" can reach: ${folders.join(', ')}`);
+          }
+        } catch (err: any) {
+          console.warn(`[mcp] Couldn't ask "${config.name}" which folders it can reach: ${err.message}`);
+        }
+      }
     } catch (err: any) {
       console.warn(`[mcp] Failed to connect to server "${config.name}": ${err.message}`);
     }
@@ -124,6 +143,15 @@ export function hasMcpTools(): boolean {
   return mcpTools.length > 0;
 }
 
+// One line per server, tool names only, e.g.
+// "filesystem (read_text_file, write_file, list_directory)" — short enough
+// for the chat/complex routing prompt, unlike getMcpToolsDescription.
+export function getMcpToolSummary(): string {
+  const byServer = new Map<string, string[]>();
+  for (const t of mcpTools) byServer.set(t.serverName, [...(byServer.get(t.serverName) ?? []), t.toolName]);
+  return [...byServer].map(([server, names]) => `${server} (${names.join(", ")})`).join("; ");
+}
+
 // Empty string when no tools are connected — appended straight into
 // server.ts's system-instruction block, so a no-op here means zero prompt
 // bloat when MCP isn't configured at all.
@@ -138,6 +166,12 @@ export function getMcpToolsDescription(): string {
     return `- ${t.qualifiedName}: ${t.description}\n  Arguments schema: ${JSON.stringify(schema)}`;
   }).join('\n');
 
+  const folderNotes = [...mcpFolders].map(([server, folders]) => {
+    const listTool = mcpTools.find(t => t.serverName === server && t.toolName === 'list_directory');
+    const example = listTool ? ` For example, "what files are in my folder?" -> [MCP_TOOL: ${listTool.qualifiedName}] followed by {"path": ${JSON.stringify(folders[0])}} on the next line.` : '';
+    return `The ${server} tools can reach these folders on the user's PC: ${folders.join(', ')}. When the user talks about their files or a folder ("my files", "my test folder", "that folder", a file name) they mean these — use the tools on them straight away, don't ask for a path and don't web-search.${example}`;
+  }).join('\n');
+
   return `
 You also have access to the following external tools. These reach LOCAL resources (files, data, devices) that a web search cannot — if the request is about something one of these tools covers (e.g. a local file's contents), use a tool, never [SEARCH: ...], since a web search will never find local file contents. Use a tool ONLY when it's genuinely necessary to answer the user's request — not for things you already know or can answer directly. To call one, respond with EXACTLY this and nothing else, no other words:
 
@@ -145,7 +179,7 @@ You also have access to the following external tools. These reach LOCAL resource
 {"argument": "value"}
 
 The JSON object on the second line must match the tool's arguments schema. Use {} if it takes no arguments.
-
+${folderNotes ? `\n${folderNotes}\n` : ''}
 Available tools:
 ${toolList}
 `;

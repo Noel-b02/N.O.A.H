@@ -5,10 +5,10 @@ import path from 'path';
 import dotenv from 'dotenv';
 import { randomUUID } from 'crypto';
 import { startTelegramBot } from './telegram';
-import { startMcpServers, stopMcpServers, getMcpToolsDescription, callMcpTool, hasMcpTools } from './mcp';
+import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSummary, callMcpTool, hasMcpTools } from './mcp';
 import { webSearch, WebSearchResult } from './search';
 import { callOllamaModel } from './ollama';
-import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt } from "./backgroundPrompts";
+import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 
 dotenv.config();
@@ -1247,6 +1247,9 @@ function resolveModelMentions(text: string, pulled: PulledModel[]): string[] {
     let score: number;
     let at: number;
     const exactAt = lower.indexOf(name);
+    // "noah" is also the assistant's name, so "Hey Noah, ..." must not count
+    // as a mention of noah:4b — only the full model name does.
+    if (family === "noah" && exactAt < 0) continue;
     if (exactAt >= 0) {
       score = 100;
       at = exactAt;
@@ -4003,17 +4006,33 @@ app.post('/api/chat', async (req, res) => {
   const looksLikeDocumentQuestion = hasActiveDocument && !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeSearchQuery && !isStickySearchFollowup && !looksLikeFusionRequest && !looksLikeImageGenRequest;
   console.log("LOOKS LIKE DOCUMENT QUESTION:", looksLikeDocumentQuestion);
 
-  // hasMcpTools() forces every turn to the bigger model whenever any MCP
-  // server is connected, not just ones that end up actually calling a tool
-  // — confirmed live that the small default chat model narrated an
-  // intention to use a tool but never emitted the real [MCP_TOOL: ...] tag,
-  // while the bigger model got it right first try on the identical prompt.
-  // Same "needs reliable structured output" reasoning wantsModification
-  // already gets regardless of message length. Only matters at all once MCP
-  // is configured, so this has zero effect on Noah's default behavior.
-  const isComplex = wantsModification || isRecallQuery || isStickyRecallFollowup || looksLikeStatusQuery || looksLikeVisionStatusQuery || looksLikeHardwareQuery || looksLikeModelRecommendQuery || looksLikeHeadlinesQuery || looksLikeSearchQuery || isStickySearchFollowup || looksLikeFusionRequest || looksLikeMeshEditRequest || looksLikeImageGenRequest || looksLikeImageEditRequest || looksLikeDocumentQuestion || hasMcpTools() || (
+  const ruleSaysComplex = wantsModification || isRecallQuery || isStickyRecallFollowup || looksLikeStatusQuery || looksLikeVisionStatusQuery || looksLikeHardwareQuery || looksLikeModelRecommendQuery || looksLikeHeadlinesQuery || looksLikeSearchQuery || isStickySearchFollowup || looksLikeFusionRequest || looksLikeMeshEditRequest || looksLikeImageGenRequest || looksLikeImageEditRequest || looksLikeDocumentQuestion || (
     wordCount > 5 && /(typescript|javascript|debug|refactor|git|branch)/i.test(message)
   );
+
+  // Turns no rule claimed: the chat model itself decides whether it's plain
+  // chat or needs the bigger model — tool use (MCP), code, or careful
+  // reasoning. noah:4b got 40/40 on distill/routecheck.ts at ~250 ms. This
+  // replaces sending every turn to the bigger model whenever MCP is
+  // connected (the small model would narrate using a tool without emitting
+  // the [MCP_TOOL: ...] tag); if the check fails, that's still the fallback.
+  // Image questions are answered by CODE_MODEL directly, so skip them.
+  let isComplex = ruleSaysComplex;
+  if (!ruleSaysComplex && !hasAttachedImage) {
+    // Only the end of the last reply — that's where an offer ("want me to
+    // save that to a file?") sits, and long replies would slow the check.
+    const previousReply = [...conversationHistory].reverse().find(h => h.startsWith("Assistant"))?.replace(/^Assistant[^:]*:\s*/, "").slice(-400);
+    try {
+      // 30s: if the chat model was unloaded after idling, this call pays its
+      // reload (seen taking 4-13s here), which a SMALL reply would need anyway.
+      const raw = await callOllamaModel(routePrompt({ message, tools: getMcpToolSummary(), previousReply }), 5, CHAT_MODEL, 30000, 0);
+      isComplex = /\bBIG\b/i.test(raw);
+      console.log(`[route] ${isComplex ? "BIG" : "SMALL"} (${raw.trim()})`);
+    } catch (err: any) {
+      isComplex = hasMcpTools();
+      console.log(`[route] check failed (${err.message}) — using ${isComplex ? "BIG" : "SMALL"}`);
+    }
+  }
 
   const selectedModel = isComplex? CODE_MODEL: CHAT_MODEL;
 
