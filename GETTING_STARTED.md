@@ -60,6 +60,11 @@ ollama pull qwen3.5:9b
 ollama pull nomic-embed-text
 ```
 
+For everyday chat Noah prefers `noah:4b`, which is qwen3.5:4b fine-tuned for
+its background jobs (spotting things to remember, settings changes, search
+follow-ups). It isn't on the Ollama registry. Build it with the steps in
+`distill/Modelfile`; until then Noah uses `qwen3.5:4b` automatically.
+
 The first is used for everyday chat, the second for more complex requests,
 Fusion 360 code generation, and — if you set up Hunyuan3D-2 — verifying
 image-to-3D reference photos. Both need to support vision input for the
