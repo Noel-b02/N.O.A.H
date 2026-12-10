@@ -2323,7 +2323,13 @@
       if (!voiceOutputEnabled) return null;
       const myToken = ++speechQueueToken;
       const MIN_CHUNK_LENGTH = 12;   // same as splitIntoSentences
+      // The first thing said decides how long Noah seems to take, so if the
+      // opening sentence runs long, start on its first clause instead
+      // (", " / ": " / "; " once this much has arrived) rather than waiting
+      // for the full stop. Later sentences are prepared while he's talking.
+      const FIRST_CLAUSE_MIN = 40;
       let buffer = '';               // streamed text not yet cut into a sentence
+      let queuedAny = false;
       const sentences = [];          // complete sentences waiting for TTS
       let nextAudio = null;          // TTS request for the next sentence, started early
       let finished = false;
@@ -2334,6 +2340,7 @@
 
       function queueSentence(text) {
         if (!text || !isCurrent()) return;
+        queuedAny = true;
         sentences.push(text);
         // Fetch ahead while the previous sentence is still playing.
         if (running && !nextAudio) nextAudio = fetchSpeechAudioUrl(sentences.shift());
@@ -2367,15 +2374,29 @@
           if (!text || finished) return;
           buffer += text;
           // A sentence ends at . ! ? followed by whitespace, or a line break
-          // (list items). Only cut where whitespace has already arrived —
-          // the end of the buffer might still become "3.14" or "e.g.".
-          const boundary = /[.!?]+(?=\s)|\n/g;
+          // (list items). Closing quotes/brackets and markdown bold/italics
+          // right after the punctuation still count — `return."` and
+          // `**three hearts.**` are sentence ends too (missing those held
+          // speech back until a later sentence). Only cut where whitespace
+          // has already arrived: the end of the buffer might still become
+          // "3.14" or "e.g.".
+          const boundary = /[.!?]+["'”’)\]*_]*(?=\s)|\n/g;
           let cut = 0;
           let match;
           while ((match = boundary.exec(buffer)) !== null) {
             const end = match.index + match[0].length;
             const chunk = buffer.slice(cut, end).trim();
             if (chunk.length >= MIN_CHUNK_LENGTH) { queueSentence(chunk); cut = end; }
+          }
+          if (!queuedAny && cut === 0) {
+            // Still no sentence end in a long opener: take the last clause
+            // break that's far enough in.
+            const clause = /[,;:—](?=\s)/g;
+            let clauseEnd = 0;
+            while ((match = clause.exec(buffer)) !== null) {
+              if (match.index + 1 >= FIRST_CLAUSE_MIN) clauseEnd = match.index + 1;
+            }
+            if (clauseEnd) { queueSentence(buffer.slice(0, clauseEnd).trim()); cut = clauseEnd; }
           }
           buffer = buffer.slice(cut);
         },

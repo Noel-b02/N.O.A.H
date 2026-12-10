@@ -8,7 +8,7 @@ import { startTelegramBot } from './telegram';
 import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSummary, callMcpTool, hasMcpTools } from './mcp';
 import { webSearch, WebSearchResult } from './search';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
-import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt } from "./backgroundPrompts";
+import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 
 dotenv.config();
@@ -3270,11 +3270,30 @@ app.post('/api/chat', async (req, res) => {
   // it on the word "remember" (see REMEMBER_QUESTION_PATTERN above).
   const NEGATED_MODIFICATION_PATTERN = /\b(no|not|don'?t|didn'?t|without|never)\s+(\w+\s+){0,2}(changes?|modif(y|ication)|updates?)\b/i;
 
-  const wantsModification = !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeCompareModelsRequest && !NEGATED_MODIFICATION_PATTERN.test(message) && (
+  const keywordSaysModification = !looksLikeMeshEditRequest && !looksLikeFaceEnrollRequest && !looksLikeCompareModelsRequest && !NEGATED_MODIFICATION_PATTERN.test(message) && (
     (REMEMBER_QUESTION_PATTERN.test(message) || FORGETFUL_STATEMENT_PATTERN.test(message))
       ? /(modify|change|rewrite|update|edit|improve|refactor|memorize|store|save)/i.test(message)
       : /(modify|change|rewrite|update|edit|improve|refactor|remember|memorize|store|save)/i.test(message)
   );
+
+  // The keywords alone fired on "I'm not asking you to update anything",
+  // "I could just update your instructions", "save that list to a file",
+  // "how can I improve this function"... — so they're now only a cheap
+  // first pass, and the chat model decides from the message (and Noah's
+  // last reply, for "yes, update it") whether the user really wants Noah to
+  // change himself. ~0.1s, only on messages with one of those words; 32/32
+  // on distill/modcheck.ts. If the check fails, the keywords decide as before.
+  let wantsModification = keywordSaysModification;
+  if (keywordSaysModification) {
+    const lastReply = [...conversationHistory].reverse().find(h => h.startsWith("Assistant"))?.replace(/^Assistant[^:]*:\s*/, "").slice(-400);
+    try {
+      const raw = await callOllamaModel(modificationIntentPrompt({ message, previousReply: lastReply }), 3, CHAT_MODEL, 30000, 0);
+      wantsModification = /\bYES\b/i.test(raw);
+      console.log(`[modify] trigger word found — model says ${wantsModification ? "YES" : "NO"} (${raw.trim()})`);
+    } catch (err: any) {
+      console.log(`[modify] check failed (${err.message}) — going by the trigger word`);
+    }
+  }
 
   console.log( "WANTS MODIFICATION:", wantsModification );
 
@@ -3713,6 +3732,9 @@ app.post('/api/chat', async (req, res) => {
     const canStream = wantsStream && !wantsModification;
     async function callOllamaStreamed(prompt: string, numPredict: number, think: boolean): Promise<string> {
       if (!canStream) return callOllama(prompt, numPredict, think);
+      const startedAt = Date.now();
+      let firstTextAt = 0;
+      let stats: { load_duration?: number; prompt_eval_count?: number; prompt_eval_duration?: number; eval_count?: number; eval_duration?: number } | null = null;
       const ollamaRes = await fetch(OLLAMA_URL, {
         method: "POST",
         signal: controller.signal,
@@ -3757,15 +3779,27 @@ app.post('/api/chat', async (req, res) => {
           const line = pending.slice(0, newline).trim();
           pending = pending.slice(newline + 1);
           if (!line) continue;
-          const chunk = JSON.parse(line) as { response?: string; error?: string };
+          const chunk = JSON.parse(line) as { response?: string; error?: string; done?: boolean; load_duration?: number; prompt_eval_count?: number; prompt_eval_duration?: number; eval_count?: number; eval_duration?: number };
           if (chunk.error) throw new Error(`Ollama error: ${chunk.error}`);
-          if (chunk.response) { full += chunk.response; send(); }
+          if (chunk.response) {
+            full += chunk.response;
+            const before = sentUpTo;
+            send();
+            if (!firstTextAt && sentUpTo > before) firstTextAt = Date.now();
+          }
+          if (chunk.done) stats = chunk;
         }
       }
       // A trailing partial "[SEAR" that never became a tag is real text.
       if (!sawTag && sentUpTo < full.length) {
         streamWrite({ type: "delta", text: full.slice(sentUpTo) });
+        if (!firstTextAt) firstTextAt = Date.now();
       }
+      // Where a slow reply's time went: loading the model, reading the
+      // prompt (uncached part), or writing the answer.
+      const secs = (ns?: number) => ((ns ?? 0) / 1e9).toFixed(2);
+      console.log(`[stream] ${selectedModel}: first text ${firstTextAt ? ((firstTextAt - startedAt) / 1000).toFixed(2) + "s" : "never (tag)"}, done ${((Date.now() - startedAt) / 1000).toFixed(2)}s` +
+        ` | load ${secs(stats?.load_duration)}s, prompt ${stats?.prompt_eval_count ?? "?"} tok in ${secs(stats?.prompt_eval_duration)}s, answer ${stats?.eval_count ?? "?"} tok in ${secs(stats?.eval_duration)}s`);
       return full;
     }
 
