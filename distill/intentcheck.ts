@@ -39,6 +39,15 @@ const CASES: C[] = [
   { m: "forget Joshua's face", want: "FACES" },
   { m: "that's my brother Joshua", want: "FACES", prev: "Someone I don't recognize just showed up." },
   { m: "can you learn what my girlfriend looks like?", want: "FACES" },
+  // VOICES
+  { m: "learn my voice", want: "VOICES" },
+  { m: "can you learn Sam's voice?", want: "VOICES" },
+  { m: "I want to teach you my voice", want: "VOICES" },
+  { m: "forget my voice", want: "VOICES" },
+  { m: "do you recognise my voice?", want: "VOICES" },
+  { m: "whose voices do you know?", want: "VOICES" },
+  { m: "who's speaking?", want: "VOICES" },
+  { m: "can you tell who is talking just from the sound?", want: "VOICES" },
   // WEATHER
   { m: "Ainoa, what's the weather forecast tomorrow?", want: "WEATHER" },
   { m: "What about the weather forecast over the weekend?", want: "WEATHER" },
@@ -92,6 +101,8 @@ const CASES: C[] = [
   // SETTINGS
   { m: "talk faster please", want: "SETTINGS" },
   { m: "change your voice to a British one", want: "SETTINGS" },
+  { m: "I lost my voice from shouting at the match", want: "CHAT" },
+  { m: "your voice sounds really nice today", want: "CHAT" },
   { m: "turn the camera off", want: "SETTINGS" },
   { m: "use my headset mic", want: "SETTINGS" },
   // MEMORY
@@ -129,6 +140,7 @@ const src = fs.readFileSync(new URL("../server.ts", import.meta.url), "utf8");
 const pattern = (name: string) => eval(src.match(new RegExp(`const ${name} = (/.*/[a-z]*);`))![1]) as RegExp;
 const KEYWORDS: [Intent, RegExp[]][] = [
   ["FACES", [pattern("FACE_LIST_PATTERN"), /\b(scan|remember|learn|forget|delete|enrol+)\b.{0,25}\bface\b|samples of me/i]],
+  ["VOICES", [pattern("VOICE_TEACH_PATTERN"), pattern("VOICE_QUESTION_PATTERN"), /\b(?:forget|delete|remove|erase)\b.{0,20}\bvoice\b/i]],
   ["RECALL", [pattern("RECALL_TRIGGER_PATTERN")]],
   ["STATUS", [pattern("STATUS_TRIGGER_PATTERN")]],
   ["CAMERA", [pattern("VISION_STATUS_TRIGGER_PATTERN"), pattern("SNAPSHOT_TRIGGER_PATTERN"), pattern("CAMERA_LOOK_PATTERN")]],

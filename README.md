@@ -60,6 +60,11 @@ to a third-party API by default.
   holding?" and he takes one photo, on request only, and shows or answers
   from it. Runs entirely locally and CPU-only. See `VISION_SETUP.md`,
   especially its Privacy section, before enabling.
+- **Voice recognition** (optional, 26 MB model): Noah learns who is speaking.
+  Say "learn my voice" and talk for about 20 seconds; after that he knows your
+  voice, and whenever the camera can see just you while you talk to him he
+  learns it a little better by itself. Runs locally on the CPU and keeps only
+  numbers, never audio. See `SPEECH_SETUP.md`.
 - **Telegram bot**: text or send voice notes to Noah from anywhere, not just
   the local web UI, and get text + voice-note replies back — the bridge
   reuses Noah's real chat handler, so it can do everything the web UI can.

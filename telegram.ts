@@ -85,7 +85,8 @@ async function tgGetUpdates(offset: number, timeoutSec: number): Promise<any[]> 
 async function transcribeViaLocalServer(audioBuffer: Buffer): Promise<string> {
   const res = await fetch(`${LOCAL_SERVER_URL}/api/transcribe`, {
     method: 'POST',
-    headers: { 'Content-Type': 'audio/ogg' },
+    // Marked so the server doesn't take it for the room's microphone (voice recognition).
+    headers: { 'Content-Type': 'audio/ogg', 'X-Noah-Source': 'telegram' },
     body: new Uint8Array(audioBuffer)
   });
   const data = await res.json() as { text?: string; error?: string };

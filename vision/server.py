@@ -253,6 +253,10 @@ _recent_identities = deque(maxlen=RECOGNITION_WINDOW)
 # Windows Camera app holds it exclusively and blocks DirectShow entirely)
 # looks identical to a genuinely empty room to anything reading /status.
 _camera_reachable = True
+# What the most recent frame itself showed (not the smoothed identity above):
+# when it was read, how many faces were in it, and who the largest was. Lets
+# Noah tell that exactly one known person is in view right now.
+_last_tick = None
 
 
 def capture_one_frame():
@@ -305,7 +309,7 @@ def note_identity(identity, latest_raw, now):
 
 
 def scan_loop():
-    global _camera_reachable
+    global _camera_reachable, _last_tick
     while True:
         # A live enrolment holds the camera for its whole session — skip
         # scanning until it's done rather than fight it for the device.
@@ -318,8 +322,10 @@ def scan_loop():
             finally:
                 _camera_lock.release()
             raw_identity = None
+            face_count = 0
             if frame is not None:
                 faces = face_app.get(frame)
+                face_count = len(faces)
                 if faces:
                     # Multiple simultaneous people is real scope creep this
                     # feature doesn't need — just take the largest face.
@@ -334,6 +340,8 @@ def scan_loop():
 
             with _state_lock:
                 _camera_reachable = frame is not None
+                if frame is not None:
+                    _last_tick = {"at": time.time(), "faces": face_count, "identity": raw_identity}
                 # A failed capture isn't evidence of anything — skip it
                 # rather than let it count as a "nobody's there" vote.
                 if frame is not None:
@@ -376,7 +384,10 @@ async def status():
     # is read-only — for a direct "who's there right now" style question,
     # which shouldn't consume/clear the event queue as a side effect.
     with _state_lock:
-        return {"identity": _current_identity, "camera_ok": _camera_reachable}
+        tick = None
+        if _last_tick is not None:
+            tick = {**_last_tick, "age": round(time.time() - _last_tick["at"], 1)}
+        return {"identity": _current_identity, "camera_ok": _camera_reachable, "tick": tick}
 
 
 # A camera opened cold hands back dark, badly exposed frames until its auto
