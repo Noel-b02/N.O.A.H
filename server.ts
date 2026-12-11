@@ -710,6 +710,23 @@ function writeFile(filepath: string, content: string): void {
   fs.writeFileSync(filepath, content, 'utf8');
 }
 
+// Swaps `match` for `replace` once, or returns null if the text isn't in the
+// file. The model writes line breaks as "\n", but files saved on Windows (like
+// personality.txt) use "\r\n", so an exact search finds nothing and the edit
+// used to vanish without a word. Tries the text as written, then re-broken
+// with the file's own line endings. (Slicing, not String.replace, so a "$&"
+// in the new text isn't treated as a pattern.)
+function replaceExactText(content: string, match: string, replace: string): string | null {
+  if (!match) return null;
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const fit = (s: string) => s.replace(/\r\n/g, "\n").replace(/\n/g, eol);
+  for (const [m, r] of [[match, replace], [fit(match), fit(replace)]]) {
+    const at = content.indexOf(m);
+    if (at !== -1) return content.slice(0, at) + r + content.slice(at + m.length);
+  }
+  return null;
+}
+
 function loadMemory(): string {
   try {
     return fs.readFileSync(MEMORY_FILE, "utf8");
@@ -4124,7 +4141,7 @@ app.post('/api/chat', async (req, res) => {
         }
         pendingVoiceEnrollment = null;
         console.log(`[voice] Taught ${enrol.name}'s voice: ${enrol.samples} clips, ${enrol.seconds.toFixed(0)}s`);
-        return voiceStep(`That's enough — I'll recognise ${enrol.name}'s voice from now on.` +
+        return voiceStep(`That's enough — I'll recognise ${ownerName()?.toLowerCase() === enrol.name.toLowerCase() ? "your" : `${enrol.name}'s`} voice from now on.` +
           (isVisionEnabled() ? " And whenever the camera can see just you while you talk to me, I'll keep learning it, so I should get better at it." : ""));
       } catch (err: any) {
         pendingVoiceEnrollment = null;
@@ -4248,7 +4265,7 @@ app.post('/api/chat', async (req, res) => {
         return voiceReply("I couldn't reach the speech service to do that.");
       }
     }
-    if (fresh && MEMORY_NO_PATTERN.test(message)) return voiceReply(`Okay, I'll keep ${pending.name}'s voice.`);
+    if (fresh && MEMORY_NO_PATTERN.test(message)) return voiceReply(`Okay, I'll keep ${voiceOwnerOrName(pending.name)} voice.`);
   }
 
   if (voiceTeachTarget || voiceForgetTarget || voiceQuestion) {
@@ -4277,20 +4294,19 @@ app.post('/api/chat', async (req, res) => {
       const match = voices.people.find(p => p.name.toLowerCase() === name.toLowerCase());
       if (!match) return voiceReply(name.startsWith("?") ? "I'm not sure whose voice you mean." : `I don't have a saved voice for ${name}.`);
       pendingVoiceForget = { name: match.name, createdAt: Date.now() };
-      return voiceReply(`Forget ${match.name}'s voice? That deletes all ${plural(match.samples, "sample")} and can't be undone.`);
+      return voiceReply(`Forget ${voiceOwnerOrName(match.name)} voice? That deletes all ${plural(match.samples, "sample")} and can't be undone.`);
     }
 
-    // A question. Spoken: say who that sounded like. Either way: who I know.
-    const list = voices.people.map(p => `${p.name} (${p.taught > 0 ? `${plural(p.taught, "sample")} taught` : ""}${p.taught > 0 && p.learned > 0 ? ", " : ""}${p.learned > 0 ? `${p.learned} learned from the camera` : ""})`);
-    const listText = list.length <= 1 ? list[0] ?? "" : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+    // A question. Noel asked that Noah never say whose voices he has learned
+    // (the room may be full of people), so answers give counts, not names.
+    const taughtTotal = voices.people.reduce((n, p) => n + p.taught, 0);
+    const learnedTotal = voices.people.reduce((n, p) => n + p.learned, 0);
+    const parts = [taughtTotal > 0 ? `${plural(taughtTotal, "sample")} taught` : "", learnedTotal > 0 ? `${learnedTotal} learned from the camera` : ""].filter(Boolean);
     const known = voices.people.length === 0
       ? `I don't know anyone's voice yet. Say "learn my voice" and talk to me for about ${VOICE_ENROLL_TARGET_SECONDS} seconds.`
-      : `I know ${plural(voices.people.length, "voice")}: ${listText}.`;
+      : `I know ${plural(voices.people.length, "voice")}${parts.length ? ` (${parts.join(", ")})` : ""}. I don't say whose.`;
     if (voiceClip && voices.people.length > 0) {
-      const sp = voiceClip.speaker;
-      const heard = sp.name
-        ? `That sounded like ${sp.name}.`
-        : sp.best ? `I don't recognise that voice — the closest I know is ${sp.best}, but not close enough to say.` : "I don't recognise that voice.";
+      const heard = voiceClip.speaker.name ? "I recognise that voice." : "I don't recognise that voice.";
       return voiceReply(`${heard} ${known}`);
     }
     if (!voiceClip && voices.people.length > 0 && /\b(my|me|speaking|talking|this)\b/i.test(message)) {
@@ -5021,7 +5037,7 @@ app.post('/api/chat', async (req, res) => {
   // doesn't know — a missed match shouldn't make him treat the owner as a guest.
   const voiceOwner = ownerName();
   const voiceContext = voiceClip?.speaker.name && voiceOwner && voiceClip.speaker.name.toLowerCase() !== voiceOwner.toLowerCase()
-    ? `This message was spoken aloud, and voice recognition says the speaker is ${voiceClip.speaker.name}, not ${voiceOwner}. Talk to ${voiceClip.speaker.name}; don't assume what you know about ${voiceOwner} applies to them.\n\n`
+    ? `This message was spoken aloud, and voice recognition says the speaker is ${voiceClip.speaker.name}, not ${voiceOwner}. Talk to ${voiceClip.speaker.name}; don't assume what you know about ${voiceOwner} applies to them. Never say that you recognised them by their voice, and never say whose voices you have learned.\n\n`
     : "";
 
   const metaSystemInstruction = (
@@ -6502,11 +6518,13 @@ Now generate code for this request: "${message}"`;
 
       // 2. Checkout new draft branch
       const branchName = `feature/ai-${Date.now()}`;
+      const startingBranch = runGitCommand(["branch", "--show-current"]) || "master";
 
       runGitCommand([ "checkout", "-b", branchName]);
 
-      activeDraftBranch = branchName;      
+      activeDraftBranch = branchName;
       pendingFiles = [];
+      let skippedEdits = 0;
 
       // 3. Write drafts to disk
       for (const mod of jsonModifications) {
@@ -6522,7 +6540,13 @@ Now generate code for this request: "${message}"`;
 
           const currentContent = loadFile(mod.file);
 
-          const updatedContent = currentContent.replace( mod.match, mod.replace);
+          const updatedContent = replaceExactText(currentContent, mod.match, mod.replace);
+
+          if (updatedContent === null) {
+            console.warn(`Edit skipped: the text to replace wasn't found in ${mod.file}`);
+            skippedEdits++;
+            continue;
+          }
 
           writeFile( mod.file, updatedContent );
 
@@ -6589,8 +6613,27 @@ Now generate code for this request: "${message}"`;
         pendingFiles.push(update.filepath);
       }
 
+      gitDiff = pendingFiles.length > 0 ? runGitCommand(["diff", "--", ...pendingFiles]) : "";
+
+      // Nothing actually changed (the text to replace wasn't in the file, or
+      // the new text was identical): don't leave an empty draft branch for the
+      // user to approve — go back and say so.
+      if (!gitDiff.trim()) {
+        runGitCommand(["checkout", startingBranch]);
+        runGitCommand(["branch", "-D", branchName]);
+        activeDraftBranch = null;
+        pendingFiles = [];
+        pendingCommit = null;
+        console.warn(`Draft ${branchName} changed nothing — discarded.`);
+        return res.json({
+          response: "I tried to draft that change, but it didn't alter any file" +
+            (skippedEdits > 0 ? " — the text I meant to replace isn't in the file the way I wrote it" : "") +
+            ", so there's nothing to review and nothing was updated. Try rephrasing it, or tell me exactly which line to change.",
+          hasProposedChanges: false
+        });
+      }
       hasProposedChanges = true;
-      gitDiff = runGitCommand(["diff"]);
+      if (skippedEdits > 0) console.warn(`${skippedEdits} edit(s) in this draft were skipped (text not found).`);
     }
 
     const cleanText = isPureJsonResponse
