@@ -305,6 +305,76 @@ let pendingCommit: CommitInfo | null = null;
 // the user about explicitly rather than just reading GPU utilization.
 let gpuExclusiveTaskRunning = false;
 
+// --- The long job in progress (3D model, picture) ---
+// Messages sent during one can't be answered (it holds requestInFlight and
+// the chat model is unloaded), so they get this instead: what's being made,
+// which step it's on, and how long similar jobs took (recorded in
+// JOB_TIMINGS_PATH as each one finishes).
+interface RunningJob {
+  kind: string;        // timing bucket: "3D model", "3D model (shape only)", "picture", "photo restyle"
+  what: string;        // 'a 3D model of "Spider-Man bust"'
+  startedAt: number;
+  step: string | null; // "painting the colours on"
+  succeeded: boolean;
+}
+let runningJob: RunningJob | null = null;
+const JOB_TIMINGS_PATH = path.join(__dirname, "logs", "job-timings.json");
+const JOB_TIMINGS_KEPT = 5;
+
+function loadJobTimings(): Record<string, number[]> {
+  try { return JSON.parse(fs.readFileSync(JOB_TIMINGS_PATH, "utf-8")); } catch { return {}; }
+}
+
+// Ends when the response is sent, whichever way the pipeline returns (and
+// any leftover is cleared when the next request starts, in case the page was
+// closed mid-job). Only a finished job's time is kept — a failed one stops
+// early and would skew it.
+function startJob(res: express.Response, kind: string, what: string): void {
+  const job: RunningJob = { kind, what, startedAt: Date.now(), step: null, succeeded: false };
+  runningJob = job;
+  res.once("finish", () => {
+    if (runningJob === job) runningJob = null;
+    if (!job.succeeded) return;
+    const timings = loadJobTimings();
+    timings[kind] = [...(timings[kind] ?? []), Date.now() - job.startedAt].slice(-JOB_TIMINGS_KEPT);
+    try {
+      fs.mkdirSync(path.dirname(JOB_TIMINGS_PATH), { recursive: true });
+      fs.writeFileSync(JOB_TIMINGS_PATH, JSON.stringify(timings, null, 2));
+    } catch (err: any) {
+      console.warn("[job] Couldn't save job timings:", err.message);
+    }
+  });
+}
+
+function jobStep(step: string): void {
+  if (runningJob) runningJob.step = step;
+}
+
+function jobSucceeded(): void {
+  if (runningJob) runningJob.succeeded = true;
+}
+
+const minutesText = (ms: number) => {
+  const m = Math.round(ms / 60000);
+  return m <= 1 ? "about a minute" : `${m} minutes`;
+};
+
+function jobStatusReply(job: RunningJob): string {
+  const elapsed = Date.now() - job.startedAt;
+  let reply = `I'm still making ${job.what} — ${job.step ?? "getting started"}, ${minutesText(elapsed)} in.`;
+  const past = [...(loadJobTimings()[job.kind] ?? [])].sort((a, b) => a - b);
+  if (past.length > 0) {
+    const typical = past[Math.floor(past.length / 2)];
+    const left = typical - elapsed;
+    reply += left > 90000
+      ? ` ${past.length === 1 ? "The last one" : "These usually"} took about ${minutesText(typical)}, so roughly ${minutesText(left)} more.`
+      : ` It should be nearly done — ${past.length === 1 ? "the last one" : "these usually"} took about ${minutesText(typical)}.`;
+  } else {
+    reply += " I haven't timed one of these before, so I can't say how much longer yet.";
+  }
+  return reply + " I can't answer anything else until it's finished.";
+}
+
 function loadHistory(): string[] {
   try {
     return JSON.parse(
@@ -1105,9 +1175,19 @@ function unloadOllamaModels(): void {
 // against Ollama/speech contending with any one of them, which is still a
 // real risk now that up to four back-to-back GPU-heavy steps can run in
 // one request. Revisit once there's real headroom data, not before.
+// Speech only needs stopping if .env puts it on the GPU. By default Whisper
+// and Kokoro both run on the CPU (see speech/server.py), so stopping it
+// freed no VRAM and only left Noah deaf for the whole job — "how long will
+// it take?" couldn't even be asked out loud.
+function speechUsesGpu(): boolean {
+  return (process.env.WHISPER_DEVICE ?? "cpu").toLowerCase() !== "cpu"
+    || (process.env.KOKORO_USE_GPU ?? "").toLowerCase() === "true";
+}
+
 async function withGpuExclusive<T>(fn: () => Promise<T>): Promise<T> {
+  const pauseSpeech = speechUsesGpu();
   unloadOllamaModels();
-  stopSpeechService();
+  if (pauseSpeech) stopSpeechService();
   gpuExclusiveTaskRunning = true;
   // kill() is fire-and-forget (SIGTERM) — give the process a moment to
   // actually exit and release VRAM before starting the heavy step.
@@ -1115,7 +1195,7 @@ async function withGpuExclusive<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } finally {
-    startSpeechService();
+    if (pauseSpeech) startSpeechService();
     gpuExclusiveTaskRunning = false;
   }
 }
@@ -2269,6 +2349,7 @@ interface MeshRepairReport {
 // meshes slice fine without it. Only pass true after a first slice attempt
 // on the un-remeshed output has already failed; see sliceModelWithRepairFallback.
 function repairMesh(meshPath: string, forceRemesh: boolean = false): Promise<{ outputPath: string; report: MeshRepairReport } | null> {
+  jobStep("cleaning up the mesh");
   return new Promise((resolve) => {
     const repairedPath = meshPath.replace(/\.obj$/i, forceRemesh ? "_repaired_remeshed.obj" : "_repaired.obj");
     const args = [path.join(IMAGE23D_DIR, "repair_mesh.py"), meshPath, repairedPath];
@@ -2389,6 +2470,7 @@ function parseSliceEstimate(gcode3mfPath: string): Promise<{ estimatedTimeMin: n
 // "nozzle_volume_type" CLI bug — that check below still guards against it
 // for other profile combinations that might.
 function sliceModel(meshPath: string): Promise<SliceResult> {
+  jobStep("slicing it for the printer");
   return new Promise((resolve) => {
     if (!fs.existsSync(BAMBU_STUDIO_EXE)) {
       resolve({ success: false, error: `Bambu Studio not found at ${BAMBU_STUDIO_EXE}. Set BAMBU_STUDIO_EXE in .env, or see PRINTER_SETUP.md.` });
@@ -2795,6 +2877,7 @@ interface MeshGenerationResult {
 // uses its shape stage; see HUNYUAN3D_DIR's comment above). The first call
 // downloads several GB of weights from Hugging Face, hence the long timeout.
 function generateMeshWithHunyuan3D(imagePath: string): Promise<MeshGenerationResult> {
+  jobStep("building the 3D shape");
   return new Promise((resolve) => {
     if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
       resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
@@ -2859,6 +2942,7 @@ interface NovelViewResult {
 // one coordinated photoshoot. Consistency is enforced by construction here:
 // one model generates all views from one seed in a single pass.
 function generateNovelViews(seedImagePath: string, leftPath: string, backPath: string): Promise<NovelViewResult> {
+  jobStep("drawing the side and back views");
   return new Promise((resolve) => {
     if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
       resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
@@ -2917,6 +3001,7 @@ interface PoseGuidedSeedResult {
 // custom-pose-reference section. Omitted, this call is unchanged from
 // before that feature existed.
 function generatePoseGuidedSeed(prompt: string, outputPath: string, customSkeletonPath?: string | null): Promise<PoseGuidedSeedResult> {
+  jobStep("making a clean picture of the pose to work from");
   return new Promise((resolve) => {
     if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
       resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
@@ -2970,6 +3055,7 @@ interface GeneratedImageResult {
 // Plain text-to-image generation — same spawn shape as
 // generatePoseGuidedSeed above, just no customSkeletonPath/ControlNet.
 function generateImage(prompt: string, outputPath: string): Promise<GeneratedImageResult> {
+  jobStep("drawing the picture");
   return new Promise((resolve) => {
     if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
       resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
@@ -3012,6 +3098,7 @@ function generateImage(prompt: string, outputPath: string): Promise<GeneratedIma
 // spawning edit_image.py with an extra input-image-path argument ahead of
 // the prompt. Reuses GeneratedImageResult; no new type needed.
 function editImage(inputPath: string, prompt: string, outputPath: string): Promise<GeneratedImageResult> {
+  jobStep("restyling the photo");
   return new Promise((resolve) => {
     if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
       resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
@@ -3111,6 +3198,7 @@ function extractPoseSkeleton(referenceImagePath: string, outputSkeletonPath: str
 // weights from tencent/Hunyuan3D-2mv on first run, on top of the
 // shape-only model's weights.
 function generateMeshWithHunyuan3DMultiview(frontPath: string, leftPath: string, backPath: string): Promise<MeshGenerationResult> {
+  jobStep("building the 3D shape");
   return new Promise((resolve) => {
     if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
       resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
@@ -3173,6 +3261,7 @@ interface TexturePaintResult {
 // not passed as a flag here — confirmed live, peak VRAM is ~7.2GB,
 // comfortable on this 16GB card.
 function generateTexturedGlb(meshPath: string, imagePaths: string[], outputPath: string): Promise<TexturePaintResult> {
+  jobStep("painting the colours on");
   return new Promise((resolve) => {
     if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
       resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
@@ -3220,6 +3309,7 @@ function generateTexturedGlb(meshPath: string, imagePaths: string[], outputPath:
 // Mirrors executeFusionScript's shape, but hits the bridge's mesh-import
 // endpoint instead of exec()'ing generated code.
 async function importMeshToFusion(meshPath: string): Promise<FusionExecutionResult> {
+  jobStep("importing it into Fusion 360");
   try {
     const res = await fetch(`${FUSION_BRIDGE_URL}/import-mesh`, {
       method: "POST",
@@ -3252,6 +3342,13 @@ async function importMeshToFusion(meshPath: string): Promise<FusionExecutionResu
 // ensureFusionBridgeAvailable() — that function auto-launches Fusion if
 // it's not running, which would make this 3-second-polled endpoint launch
 // Fusion 360 (and block for up to 60s) just from having the HUD open.
+// How the 3D model or picture being made is going, or null — for the
+// Telegram bridge, which otherwise wouldn't see a new message until the job
+// it's waiting on is done.
+app.get('/api/job-status', (_, res) => {
+  res.json({ status: runningJob ? jobStatusReply(runningJob) : null });
+});
+
 app.get('/api/hud-metrics', async (_, res) => {
   const [ollamaHealthy, searxngHealthy, speechHealthy, fusionHealthy] = await Promise.all([
     isServiceHealthy(OLLAMA_URL.replace(/\/api\/generate$/, "/api/version")),
@@ -3324,6 +3421,7 @@ app.post('/api/agent/run', async (req, res) => {
     return res.status(429).json({ error: "Still processing the previous message — please wait." });
   }
   requestInFlight = true;
+  runningJob = null;
 
   try {
     const result = await runAgent(goal);
@@ -4089,9 +4187,13 @@ app.post('/api/chat', async (req, res) => {
   }
 
   if (requestInFlight) {
+    // Mid-3D-model or picture: say how it's going rather than just "wait".
+    // Not added to the conversation — the job's own turn is still open.
+    if (runningJob) return res.json({ response: jobStatusReply(runningJob), hasProposedChanges: false });
     return res.status(429).json({ error: "Still processing the previous message — please wait." });
   }
   requestInFlight = true;
+  runningJob = null;
 
   const endSessionPattern = /^(end session|new session|clear session|archive session)\.?$/i;
   if (endSessionPattern.test(message.trim())) {
@@ -5574,6 +5676,7 @@ Now generate code for this request: "${message}"`;
           // mirrors wantsSingleImageOnly above but for the texture+paint
           // stage. Checked against the whole message, same reasoning.
           const wantsShapeOnly = /\b(shape|geometry)\s+only\b|\b(no|not|skip|without|don'?t)\b[^.?!]*\b(textur(?:e|ing)?|colou?r(?:ed|ing)?|paint(?:ed|ing)?)\b/i.test(message);
+          startJob(res, wantsShapeOnly ? '3D model (shape only)' : '3D model', `a 3D model of "${subject}"`);
 
           // Needs exclusive use of the GPU — see withGpuExclusive's
           // comment for why. Novel-view generation and multiview mesh
@@ -5673,6 +5776,7 @@ Now generate code for this request: "${message}"`;
               // the preview matches what actually landed in Fusion, not the
               // raw pre-scale/pre-repair output.
               if (importResult.success) {
+                jobSucceeded();
                 const glbFilename = `${Date.now()}.glb`;
                 const glbPath = path.join(MODELS_DIR, glbFilename);
 
@@ -5909,6 +6013,7 @@ Now generate code for this request: "${message}"`;
       const filename = `${Date.now()}.png`;
       const outputPath = path.join(IMAGES_DIR, filename);
       fs.mkdirSync(IMAGES_DIR, { recursive: true });
+      startJob(res, "photo restyle", "your restyled photo");
 
       const editResult = await withGpuExclusive(() => editImage(inputPath, editPrompt, outputPath));
       cleanupTempFiles([inputPath]);
@@ -5916,6 +6021,7 @@ Now generate code for this request: "${message}"`;
       let editReplyText: string;
       let editedImage: GeneratedImageEntry | null = null;
       if (editResult.success) {
+        jobSucceeded();
         editedImage = registerGeneratedImage(editSubject, filename);
         editReplyText = `Here's the photo restyled as ${editSubject}.`;
       } else {
@@ -5947,12 +6053,14 @@ Now generate code for this request: "${message}"`;
       const filename = `${Date.now()}.png`;
       const outputPath = path.join(IMAGES_DIR, filename);
       fs.mkdirSync(IMAGES_DIR, { recursive: true });
+      startJob(res, "picture", `the picture of "${imageGenPrompt}"`);
 
       const genResult = await withGpuExclusive(() => generateImage(imageGenPrompt, outputPath));
 
       let imageReplyText: string;
       let generatedImage: GeneratedImageEntry | null = null;
       if (genResult.success) {
+        jobSucceeded();
         generatedImage = registerGeneratedImage(imageGenPrompt, filename);
         imageReplyText = `Here's ${imageGenPrompt}.`;
       } else {

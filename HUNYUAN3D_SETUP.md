@@ -234,7 +234,8 @@ processes per request rather than as a persistent service — this is a
 rarely-used, GPU-heavy step, and keeping it out-of-process means it doesn't
 hold VRAM hostage from Ollama/Kokoro the rest of the time. Runs under
 `withGpuExclusive` — see that function's comment in `server.ts` for why
-Ollama/speech get paused while these run.
+Ollama gets paused while these run (speech too, but only if .env puts it on
+the GPU — by default it runs on the CPU and keeps working).
 
 ## Known limitations — read before relying on this
 
