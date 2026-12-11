@@ -4,7 +4,7 @@ import { execFileSync, execFile, spawn, ChildProcess } from 'child_process';
 import path from 'path';
 import * as os from 'os';
 import dotenv from 'dotenv';
-import { randomUUID } from 'crypto';
+import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import { Readable } from 'stream';
 import { startTelegramBot } from './telegram';
 import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSummary, callMcpTool, hasMcpTools } from './mcp';
@@ -17,7 +17,7 @@ import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // Default express.json() body limit is 100kb — far too small for a
 // base64-encoded photo or document attachment (which also inflates ~33%
@@ -2196,6 +2196,13 @@ interface VoiceClip {
   at: number;
 }
 let lastVoiceClip: VoiceClip | null = null;
+// The last thing transcribed from the mic, even when it was too short to say
+// who spoke (so there's no voice clip): lets a typed-only command like an admin
+// PIN be refused when it was actually said aloud.
+let lastTranscript: { text: string; at: number } | null = null;
+function wasSpokenAloud(message: string): boolean {
+  return !!lastTranscript && Date.now() - lastTranscript.at <= VOICE_CLIP_FRESH_MS && sameWords(lastTranscript.text, message);
+}
 const VOICE_CLIP_FRESH_MS = 2 * 60 * 1000;
 const sameWords = (a: string, b: string) => a.trim().toLowerCase().replace(/\s+/g, " ") === b.trim().toLowerCase().replace(/\s+/g, " ");
 
@@ -2255,6 +2262,157 @@ async function learnVoiceFromCamera(clip: VoiceClip): Promise<void> {
       : `[voice] Not learning from this clip of ${who}: ${learned.data?.reason ?? learned.data?.detail ?? "unknown reason"}`);
   } catch (err: any) {
     console.log(`[voice] Camera learning skipped: ${err.message}`);
+  }
+}
+
+// --- Admin ---
+// The owner is the admin. Only the admin can have Noah name who he has
+// enrolled (faces and voices), forget or enrol other people, or change his own
+// personality and files. Everyone else can still chat, ask for facts, add to
+// their own face and voice, and have him remember things about themselves.
+//
+// Admin is whoever Noah recognises as the owner: a message from the owner's
+// Telegram chat, the owner's voice, or the camera seeing the owner. When none
+// of those apply, a typed PIN unlocks it for a while. Face and voice are soft
+// evidence (a photo or a recording can fool them), so this is a convenience,
+// not a lock on anything dangerous.
+const ADMIN_FILE = "admin.json"; // { salt, hash } of the PIN; git-ignored
+const ADMIN_UNLOCK_MS = 15 * 60 * 1000;
+const ADMIN_MAX_TRIES = 5;
+const ADMIN_LOCKOUT_MS = 5 * 60 * 1000;
+const ADMIN_MAX_FRAME_AGE_SECONDS = 5;
+let adminUnlockedUntil = 0;
+let adminBadTries = 0;
+let adminLockedUntil = 0;
+
+function loadAdminPin(): { salt: string; hash: string } | null {
+  try {
+    const saved = JSON.parse(fs.readFileSync(ADMIN_FILE, "utf8"));
+    return typeof saved?.salt === "string" && typeof saved?.hash === "string" ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveAdminPin(pin: string | null): void {
+  if (pin === null) {
+    try { fs.unlinkSync(ADMIN_FILE); } catch { /* none set */ }
+    return;
+  }
+  const salt = randomBytes(16).toString("hex");
+  fs.writeFileSync(ADMIN_FILE, JSON.stringify({ salt, hash: scryptSync(pin, salt, 32).toString("hex") }));
+}
+
+function adminPinMatches(pin: string): boolean {
+  const saved = loadAdminPin();
+  if (!saved) return false;
+  const given = scryptSync(pin, saved.salt, 32);
+  const wanted = Buffer.from(saved.hash, "hex");
+  return given.length === wanted.length && timingSafeEqual(given, wanted);
+}
+
+type AdminHow = "telegram" | "voice" | "face" | "pin" | "open";
+
+async function adminCheck(channel: string | undefined, voiceClip: VoiceClip | null): Promise<{ admin: boolean; how: AdminHow | null }> {
+  if (channel === "telegram") return { admin: true, how: "telegram" };
+  const owner = ownerName();
+  if (!owner) return { admin: true, how: "open" };
+  const isOwnerName = (name: string) => name.toLowerCase() === owner.toLowerCase();
+
+  // Someone else's recognised voice settles it, even inside a PIN window.
+  const heard = voiceClip?.speaker.name ?? null;
+  if (heard) return isOwnerName(heard) ? { admin: true, how: "voice" } : { admin: false, how: null };
+
+  if (isVisionEnabled()) {
+    try {
+      const r = await visionFetch("/status", undefined, 1500);
+      const who = r.ok ? r.data?.identity : null;
+      const tick = r.ok ? r.data?.tick : null;
+      if (typeof who === "string" && isOwnerName(who) && (!tick || tick.age <= ADMIN_MAX_FRAME_AGE_SECONDS)) {
+        return { admin: true, how: "face" };
+      }
+    } catch {
+      // camera off or service down: fall through to the PIN
+    }
+  }
+
+  if (Date.now() < adminUnlockedUntil) return { admin: true, how: "pin" };
+
+  // Nothing is set up to recognise the owner yet (no PIN, face or voice):
+  // behave as before rather than lock everyone out of a fresh install.
+  if (!loadAdminPin() && !enrolledFaces().some(f => isOwnerName(f.name))) {
+    const voices = await knownVoices();
+    if (!voices?.people.some(p => isOwnerName(p.name))) return { admin: true, how: "open" };
+  }
+  return { admin: false, how: null };
+}
+
+function adminDeniedReply(what: string): string {
+  return `${what} is something I only do for the owner, and I can't tell it's them asking. ` +
+    (loadAdminPin()
+      ? `If it's you, type "unlock" followed by your PIN, or look at the camera or speak to me so I can recognise you.`
+      : `There's no admin PIN set yet; once I recognise the owner, they can say "set admin pin" with 4 to 12 digits.`);
+}
+
+type AdminCommand = { kind: "unlock" | "set"; pin: string } | { kind: "remove" | "lock" | "set-help" };
+
+// PIN commands are handled before anything is logged, saved to the chat
+// history or shown to a model, so the digits never end up in any of them.
+function parseAdminCommand(message: string): AdminCommand | null {
+  const m = message.trim();
+  let x = m.match(/^(?:admin\s+)?unlock\b[^\d\n]{0,25}(\d{4,12})\s*[.!]?$/i) ?? m.match(/^pin\s*:?\s*(\d{4,12})\s*[.!]?$/i);
+  if (x) return { kind: "unlock", pin: x[1] };
+  x = m.match(/\b(?:set|change|new)\b[^\d\n]{0,30}\badmin\s+pin\b[^\d\n]{0,12}(\d{4,12})\b/i);
+  if (x) return { kind: "set", pin: x[1] };
+  if (/\b(?:set|change|new)\b[^\n]{0,30}\badmin\s+pin\b/i.test(m)) return { kind: "set-help" };
+  if (/^(?:please\s+)?(?:remove|delete|clear)\s+(?:my\s+|the\s+)?admin\s+pin\b/i.test(m)) return { kind: "remove" };
+  if (/^(?:admin\s+lock|lock\s+admin|lock\s+noah)\b/i.test(m)) return { kind: "lock" };
+  return null;
+}
+
+async function runAdminCommand(cmd: AdminCommand, channel: string | undefined, spoken: boolean): Promise<string> {
+  const now = Date.now();
+  if ("pin" in cmd) {
+    if (spoken) return "Type your PIN rather than saying it, since anyone nearby could hear it. I never save it in the chat history.";
+    if (channel === "telegram") return "You're already the admin here. Set and use the PIN on the PC instead, since it would stay in this chat.";
+  }
+  switch (cmd.kind) {
+    case "unlock": {
+      if (!loadAdminPin()) return `There's no admin PIN yet. Once I recognise you, say "set admin pin" with 4 to 12 digits.`;
+      if (now < adminLockedUntil) return `Too many wrong tries. Try again in ${Math.ceil((adminLockedUntil - now) / 60000)} minute(s).`;
+      if (adminPinMatches(cmd.pin)) {
+        adminBadTries = 0;
+        adminUnlockedUntil = now + ADMIN_UNLOCK_MS;
+        console.log("[admin] Unlocked with the PIN.");
+        return `Admin unlocked for ${ADMIN_UNLOCK_MS / 60000} minutes. Say "admin lock" to lock it sooner.`;
+      }
+      adminBadTries++;
+      console.warn(`[admin] Wrong PIN (${adminBadTries} of ${ADMIN_MAX_TRIES}).`);
+      if (adminBadTries >= ADMIN_MAX_TRIES) {
+        adminBadTries = 0;
+        adminLockedUntil = now + ADMIN_LOCKOUT_MS;
+        return `That's not the PIN, and that's too many tries. Locked out for ${ADMIN_LOCKOUT_MS / 60000} minutes.`;
+      }
+      return `That's not the PIN (${ADMIN_MAX_TRIES - adminBadTries} tries left).`;
+    }
+    case "set": {
+      if (!(await adminCheck(channel, null)).admin) return adminDeniedReply("Setting the admin PIN");
+      saveAdminPin(cmd.pin);
+      console.log("[admin] PIN set.");
+      return `Admin PIN set. I won't repeat it and it isn't saved in the chat history, but it may still be showing in the chat window. Unlock any time with "unlock" and the PIN.`;
+    }
+    case "set-help":
+      return `To set the admin PIN, type "set admin pin" followed by 4 to 12 digits in one message. Typed, not spoken, and only once I recognise you.`;
+    case "remove": {
+      if (!(await adminCheck(channel, null)).admin) return adminDeniedReply("Removing the admin PIN");
+      saveAdminPin(null);
+      adminUnlockedUntil = 0;
+      console.log("[admin] PIN removed.");
+      return "Admin PIN removed. I'll go by your face and voice only.";
+    }
+    case "lock":
+      adminUnlockedUntil = 0;
+      return "Admin locked. I'll still recognise you by face or voice.";
   }
 }
 
@@ -3841,6 +3999,7 @@ app.post('/api/transcribe', express.raw({ type: '*/*', limit: '25mb' }), async (
     const data = await response.json() as { text: string; language?: string; speaker?: VoiceClip["speaker"] & { clip_id: string; seconds: number } | null };
     // Held for the chat message that follows. Telegram voice notes are the
     // owner's phone, not the room's mic — not matched or learned from.
+    lastTranscript = req.headers['x-noah-source'] !== 'telegram' ? { text: data.text, at: Date.now() } : null;
     lastVoiceClip = data.speaker && req.headers['x-noah-source'] !== 'telegram'
       ? { text: data.text, clipId: data.speaker.clip_id, seconds: data.speaker.seconds, speaker: data.speaker, at: Date.now() }
       : null;
@@ -4326,6 +4485,16 @@ app.post('/api/chat', async (req, res) => {
     });
   }
 
+  // Admin PIN commands ("unlock 1234", "set admin pin 1234", "admin lock").
+  // Answered here, before the message is logged, kept in the history or
+  // shown to any model.
+  const adminCommand = parseAdminCommand(message);
+  if (adminCommand) {
+    const reply = await runAdminCommand(adminCommand, channel, channel !== "telegram" && wasSpokenAloud(message));
+    requestInFlight = false;
+    return res.json({ response: reply, hasProposedChanges: false });
+  }
+
   // Print confirm/cancel gets checked before anything else in the cascade
   // — a bare "print" or "yes" must win over every other intent (recall,
   // search, modification, etc.), the same way endSessionPattern above
@@ -4369,6 +4538,8 @@ app.post('/api/chat', async (req, res) => {
 
   // --- Who just spoke? ---
   const voiceClip = channel === "telegram" ? null : takeVoiceClip(message);
+  let adminVerdict: ReturnType<typeof adminCheck> | null = null;
+  const getAdmin = () => (adminVerdict ??= adminCheck(channel, voiceClip));
   const voiceStep = (reply: string) => {
     requestInFlight = false;
     return res.json({ response: reply, hasProposedChanges: false });
@@ -4545,6 +4716,7 @@ app.post('/api/chat', async (req, res) => {
 
     if (voiceTeachTarget) {
       if (channel === "telegram") return voiceReply("Voices are learned through the microphone on the PC — ask me there.");
+      if (voiceTeachTarget !== SELF && !(await getAdmin()).admin) return voiceReply(adminDeniedReply("Teaching me someone else's voice"));
       const name = voiceTeachTarget === SELF ? await resolveSpeaker(message, voiceClip?.speaker.name ?? null) : voiceTeachTarget;
       if (name.startsWith("?")) {
         return voiceReply(`I'm not sure who you are. Say "learn Sam's voice" with the name, or tell me your name first.`);
@@ -4557,6 +4729,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     if (voiceForgetTarget) {
+      if (voiceForgetTarget !== SELF && !(await getAdmin()).admin) return voiceReply(adminDeniedReply("Forgetting someone else's voice"));
       const name = voiceForgetTarget === SELF ? await resolveSpeaker(message, voiceClip?.speaker.name ?? null) : voiceForgetTarget;
       const match = voices.people.find(p => p.name.toLowerCase() === name.toLowerCase());
       if (!match) return voiceReply(name.startsWith("?") ? "I'm not sure whose voice you mean." : `I don't have a saved voice for ${name}.`);
@@ -4564,16 +4737,26 @@ app.post('/api/chat', async (req, res) => {
       return voiceReply(`Forget ${voiceOwnerOrName(match.name)} voice? That deletes all ${plural(match.samples, "sample")} and can't be undone.`);
     }
 
-    // A question. Noel asked that Noah never say whose voices he has learned
-    // (the room may be full of people), so answers give counts, not names.
+    // A question. Names only for the admin (the room may be full of people);
+    // everyone else gets counts.
+    const admin = (await getAdmin()).admin;
     const taughtTotal = voices.people.reduce((n, p) => n + p.taught, 0);
     const learnedTotal = voices.people.reduce((n, p) => n + p.learned, 0);
     const parts = [taughtTotal > 0 ? `${plural(taughtTotal, "sample")} taught` : "", learnedTotal > 0 ? `${learnedTotal} learned from the camera` : ""].filter(Boolean);
+    const named = voices.people.map(p => `${p.name} (${p.taught > 0 ? `${plural(p.taught, "sample")} taught` : ""}${p.taught > 0 && p.learned > 0 ? ", " : ""}${p.learned > 0 ? `${p.learned} learned from the camera` : ""})`);
+    const namedText = named.length <= 1 ? named[0] ?? "" : `${named.slice(0, -1).join(", ")} and ${named[named.length - 1]}`;
     const known = voices.people.length === 0
       ? `I don't know anyone's voice yet. Say "learn my voice" and talk to me for about ${VOICE_ENROLL_TARGET_SECONDS} seconds.`
-      : `I know ${plural(voices.people.length, "voice")}${parts.length ? ` (${parts.join(", ")})` : ""}. I don't say whose.`;
+      : admin
+        ? `I know ${plural(voices.people.length, "voice")}: ${namedText}.`
+        : `I know ${plural(voices.people.length, "voice")}${parts.length ? ` (${parts.join(", ")})` : ""}. I only say whose to the owner.`;
     if (voiceClip && voices.people.length > 0) {
-      const heard = voiceClip.speaker.name ? "I recognise that voice." : "I don't recognise that voice.";
+      const sp = voiceClip.speaker;
+      const heard = !admin
+        ? (sp.name ? "I recognise that voice." : "I don't recognise that voice.")
+        : sp.name
+          ? `That sounded like ${sp.name}.`
+          : sp.best ? `I don't recognise that voice. The closest I know is ${sp.best}, but not close enough to say.` : "I don't recognise that voice.";
       return voiceReply(`${heard} ${known}`);
     }
     if (!voiceClip && voices.people.length > 0 && /\b(my|me|speaking|talking|this)\b/i.test(message)) {
@@ -4620,6 +4803,11 @@ app.post('/api/chat', async (req, res) => {
   };
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const isOwner = (name: string) => ownerName()?.toLowerCase() === name.toLowerCase();
+  // Anyone may add to their own face; naming anyone else, or taking the
+  // owner's name, is admin-only.
+  const mayEnrol = async (name: string) =>
+    (await getAdmin()).admin ||
+    (!isOwner(name) && (await resolveSpeaker(message, voiceClip?.speaker.name ?? null)).toLowerCase() === name.toLowerCase());
 
   try {
     // "Yes" to "save it anyway?" / "forget X's face?"
@@ -4678,6 +4866,7 @@ app.post('/api/chat', async (req, res) => {
       if (faces.length === 0) {
         return faceReply(`I don't know anyone's face yet. Say "scan my face" and I'll learn yours with the camera.`);
       }
+      if (!(await getAdmin()).admin) return faceReply(`I know ${plural(faces.length, "face")}. I only say whose to the owner.`);
       const list = faces.map(f => `${f.name} (${plural(f.samples, "sample")})`);
       const listText = list.length === 1 ? list[0] : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
       let reply = `I know ${plural(faces.length, "face")}: ${listText}.`;
@@ -4693,6 +4882,7 @@ app.post('/api/chat', async (req, res) => {
       return faceReply(reply);
     }
 
+    if (rawForget && rawForget !== SELF && !(await getAdmin()).admin) return faceReply(adminDeniedReply("Forgetting someone else's face"));
     const forgetName = rawForget === SELF
       ? (channel === "telegram" ? ownerName() ?? "?self" : await resolveSpeaker(message, voiceClip?.speaker.name ?? null))
       : rawForget;
@@ -4709,6 +4899,7 @@ app.post('/api/chat', async (req, res) => {
       return faceReply(`I can only learn people's faces — my face recognition doesn't work on animals, so I can't learn ${pet ? `${pet}'s` : "a pet's"} face, sorry.`);
     }
 
+    if (looksLikeFaceEnrollRequest && !(await mayEnrol(faceEnrollName!))) return faceReply(adminDeniedReply("Teaching me someone else's face"));
     if (looksLikeFaceEnrollRequest) {
       const name = faceEnrollName!;
       const r = await visionFetch("/enroll", {
@@ -4730,6 +4921,7 @@ app.post('/api/chat', async (req, res) => {
     if (liveTarget) {
       if (liveTarget === "?self") return faceReply(`I don't recognise you yet — who am I scanning? Say something like "I'm Sarah, scan my face".`);
       if (liveTarget === "?") return faceReply(`Whose face should I scan? Say something like "scan Sarah's face".`);
+      if (!(await mayEnrol(liveTarget))) return faceReply(adminDeniedReply("Scanning someone else's face"));
       if (channel === "telegram") {
         return faceReply(`I can only scan a face with the camera at the PC. From here, send me a photo and say "remember this face as ${liveTarget}".`);
       }
@@ -4746,6 +4938,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     if (stranger) {
+      if (!(await getAdmin()).admin) return faceReply(adminDeniedReply("Naming a stranger's face"));
       const r = await visionFetch("/enroll/recent", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: stranger }) });
       if (r.status === 409 && r.data?.detail?.conflict) {
         pendingFaceConfirm = { kind: "recent", name: stranger, createdAt: Date.now() };
@@ -4912,10 +5105,29 @@ app.post('/api/chat', async (req, res) => {
   if (wantsModification && EXPLICIT_REMEMBER_PATTERN.test(message) && !PERSONALITY_TARGET_PATTERN.test(message)) {
     const fact = await suggestMemoryFact(message, true);
     if (fact) {
-      const reply = saveMemoryFact(fact.key, fact.value)
-        ? `Got it — I'll remember that ${fact.phrase}.`
+      // Memory is open to anyone, but a guest's facts about themselves must
+      // not land on the owner's record: they're filed under the guest's name,
+      // or Noah asks who they are first. General facts go in as they are.
+      let factKey = fact.key;
+      let filedFor: string | null = null;
+      if (!(await getAdmin()).admin && /\b(my|mine|me|myself|i|i'm|i've|i'll|i'd)\b/i.test(message)) {
+        const who = await resolveSpeaker(message, voiceClip?.speaker.name ?? null);
+        if (who.startsWith("?")) {
+          const ask = `I don't know who you are yet, so I can't file that under your name. Tell me who you are first ("I'm Sam") and then ask me again.`;
+          conversationHistory.push(`Assistant${channelTag}: ${ask}`);
+          saveHistory();
+          requestInFlight = false;
+          return res.json({ response: ask, hasProposedChanges: false });
+        }
+        if (who.toLowerCase() !== (ownerName() ?? "").toLowerCase()) {
+          factKey = `${who.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_${fact.key}`;
+          filedFor = who;
+        }
+      }
+      const reply = saveMemoryFact(factKey, fact.value)
+        ? (filedFor ? `Got it. I've noted that for ${filedFor}.` : `Got it — I'll remember that ${fact.phrase}.`)
         : "I can't save that right now — there's a drafted memory change waiting for your approval. Approve or discard it, then tell me again.";
-      console.log(`[memory] Explicit remember: ${fact.key} = ${JSON.stringify(fact.value)}`);
+      console.log(`[memory] Explicit remember: ${factKey} = ${JSON.stringify(fact.value)}`);
       conversationHistory.push(`Assistant${channelTag}: ${reply}`);
       saveHistory();
       requestInFlight = false;
@@ -6940,6 +7152,16 @@ Now generate code for this request: "${message}"`;
 
     if ( updates.length > 0 || jsonModifications.length > 0 ) {      
       
+      // Changing Noah's own personality or files is admin-only. Notes in
+      // memory.json are open to anyone (the owner still approves the diff).
+      const onlyMemory = jsonModifications.every((m: any) => m.file === MEMORY_FILE) && updates.every((u: any) => u.filepath === MEMORY_FILE);
+      if (!onlyMemory && !(await getAdmin()).admin) {
+        return res.json({
+          response: adminDeniedReply("Changing how I'm built or how I behave") + " Nothing was changed.",
+          hasProposedChanges: false
+        });
+      }
+
       // 1. Ensure clean workspace status before starting a draft branch
       const status = runGitCommand(["status", "--porcelain"]);
 
