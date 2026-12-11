@@ -65,6 +65,16 @@ to a third-party API by default.
   voice, and whenever the camera can see just you while you talk to him he
   learns it a little better by itself. Runs locally on the CPU and keeps only
   numbers, never audio. See `SPEECH_SETUP.md`.
+- **Owner-only admin**: only the owner can have Noah name who he has enrolled
+  by face or voice, forget or enrol other people, or change his own personality
+  and files. The owner is whoever Noah recognises as the owner (their Telegram
+  chat, their voice, or the camera seeing them); if he doesn't recognise them,
+  typing `unlock` and a PIN opens it for 15 minutes (`set admin pin 1234` to
+  set one, `admin lock` to lock it). Everyone else can still chat, add to their
+  own face and voice, and have him remember things about themselves (filed under
+  their own name). The PIN is typed, never spoken, and never reaches the logs or
+  the chat history. Face and voice can be fooled by a photo or a recording, so
+  this is a convenience, not a lock on anything dangerous.
 - **Telegram bot**: text or send voice notes to Noah from anywhere, not just
   the local web UI, and get text + voice-note replies back — the bridge
   reuses Noah's real chat handler, so it can do everything the web UI can.
