@@ -47,6 +47,9 @@ const CASES: C[] = [
   { m: "do you recognise my voice?", want: "VOICES" },
   { m: "whose voices do you know?", want: "VOICES" },
   { m: "who's speaking?", want: "VOICES" },
+  { m: "Fantastic, as you can see I gave you voice recognition as a soft guard", want: "CHAT" },
+  { m: "No, you definitely have voice recognition, that's why you asked me to hold the mic and talk for 20 seconds so you can learn my voice", want: "CHAT" },
+  { m: "you asked me to talk for twenty seconds so you could learn my voice", want: "CHAT" },
   { m: "can you tell who is talking just from the sound?", want: "VOICES" },
   // WEATHER
   { m: "Ainoa, what's the weather forecast tomorrow?", want: "WEATHER" },
