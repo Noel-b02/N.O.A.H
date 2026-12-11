@@ -144,7 +144,7 @@ export function intentPrompt(opts: { message: string; tools: string; previousRep
 
 Pick the ONE label that fits the message best:
 CAMERA - who or what Noah's camera sees right now, or whether it recognises them ("who do you see?", "can you see me?", "is anyone there?", "do you recognise who's here?"). Taking a picture with it is CAMERA too ("take a picture", "what am I holding?")
-FACES - Noah's list of known faces: who it knows, learning, remembering or scanning a person's face for recognition ("scan my face", "remember Sarah's face"), naming a person who just appeared, forgetting a face
+FACES - Noah's list of known faces: who it knows, learning, remembering or scanning a person's face for recognition ("scan my face", "remember Sarah's face"), naming a person who just appeared, forgetting a face. Only requests and questions: talking ABOUT face recognition (praising it, explaining it, "that's why you asked me to scan my face") is CHAT
 VOICES - Noah recognising people by their voice: learning or forgetting someone's voice ("learn my voice", "forget Sam's voice"), whose voices it knows, or who is speaking ("do you recognise my voice?", "who's talking?"). Only requests and questions: talking ABOUT voice recognition (praising it, explaining it, arguing that Noah has it, "that's why you asked me to talk so you could learn my voice") is CHAT
 WEATHER - weather, temperature or forecast, anywhere
 NEWS - today's headlines or what's in the news generally
