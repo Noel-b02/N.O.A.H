@@ -2418,7 +2418,12 @@ async function runAdminCommand(cmd: AdminCommand, channel: string | undefined, s
 
 // "learn my voice" / "learn Sam's voice" / "teach you my voice" / "enrol me by voice".
 const VOICE_TEACH_PATTERN = /\b(?:learn|remember|memori[sz]e|enrol+|register|teach|train|save|get to know|record)\b[^.?!]{0,40}?\b(?:(my)|([A-Za-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+voice\b(?!\s+(?:settings?|speed|volume|pitch))/i;
+// "No, you do have voice recognition, that's why you asked me to talk for 20
+// seconds so you can learn my voice": explaining or arguing about it, not
+// asking for it. The phrase "learn my voice" is in there, but nothing should start.
+const VOICE_NOT_A_REQUEST = /\bso (?:that )?you can\b|\bthat'?s why\b|\bwhy you\b|\byou (?:asked|told|said|wanted|made|did|were)\b|\byou(?:'ve| already| definitely)\b|\byou have(?! to)\b/i;
 function voiceToTeach(message: string): string | null {
+  if (VOICE_NOT_A_REQUEST.test(message)) return null;
   const m = message.match(VOICE_TEACH_PATTERN);
   if (m) {
     if (m[1]) return SELF;
@@ -2427,6 +2432,7 @@ function voiceToTeach(message: string): string | null {
   return /\b(?:enrol+|register)\s+me\b[^.?!]{0,20}\bvoice\b|\bvoice\s+(?:enrol+ment|training|registration)\b/i.test(message) ? SELF : null;
 }
 function voiceToForget(message: string): string | null {
+  if (VOICE_NOT_A_REQUEST.test(message)) return null;
   const m = message.match(/\b(?:forget|delete|remove|erase|wipe|unlearn)\b[^.?!]{0,20}?\b(?:(my)|([A-Za-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+voice(?:print)?s?\b/i);
   if (!m) return null;
   if (m[1]) return SELF;
@@ -4687,7 +4693,7 @@ app.post('/api/chat', async (req, res) => {
   const VOICE_ACTION_LABELS: Intent[] = ["VOICES", "FACES", "CAMERA", "MEMORY", "SETTINGS", "CHAT"];
   const voiceTeachTarget = intentAllows(VOICE_ACTION_LABELS, voiceToTeach(message) !== null) ? voiceToTeach(message) : null;
   const voiceForgetTarget = intentAllows(VOICE_ACTION_LABELS, voiceToForget(message) !== null) ? voiceToForget(message) : null;
-  const voiceQuestion = !voiceTeachTarget && !voiceForgetTarget && !hasAttachedImage
+  const voiceQuestion = !voiceTeachTarget && !voiceForgetTarget && !hasAttachedImage && !VOICE_NOT_A_REQUEST.test(message)
     && (intent ? intent === "VOICES" : VOICE_QUESTION_PATTERN.test(message));
   const voiceOwnerOrName = (target: string) => (ownerName()?.toLowerCase() === target.toLowerCase() ? "your" : `${target}'s`);
 
@@ -5562,6 +5568,8 @@ app.post('/api/chat', async (req, res) => {
     `Only say you have done something — searched, checked a website or the latest data, read a file, switched or turned off a model, changed anything — if it actually happened and its result is shown in this prompt. Never claim or promise an action you can't do in this reply; if the user tells you about a change they made (a new model, an upgrade), just acknowledge it.\n\n` +
     // Seen live: "I can't generate images directly" (he can), then "I'm
     // starting the mesh generation now" when nothing had started.
+    `You can recognise people by their voice, and by their face while the camera is on: "learn my voice" makes you listen for about 20 seconds and learn it, and while the camera sees one person you keep learning their voice as they talk to you. So never say you can't recognise voices. You never say whose voices or faces you have learned except to the owner. It is a soft guard, not a lock: a recording or a photo could fool it.\n\n` +
+
     `You can generate pictures and make 3D models, but only through your own tools, which start by themselves when the user asks plainly ("generate a picture of X", "make a 3D model of X") — they didn't start for this message, and nothing you write here can start them. So never say you are making, generating or starting one. If the user seems to want one, ask instead, naming it: "Want me to make a 3D model of X?" — a yes will start it.\n\n` +
     // Seen live: "they're fixed by the platform", "I don't have visibility
     // into my system instructions" — both false.
