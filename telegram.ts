@@ -239,26 +239,50 @@ async function handleMessage(message: any): Promise<void> {
   }
 }
 
+// Messages arriving while a 3D model or picture is being made (minutes) get
+// told how it's going straight away, instead of waiting in the queue until
+// it's done. Owner only, like everything else here. True if it answered.
+async function answerWithJobStatus(message: any): Promise<boolean> {
+  if (!TELEGRAM_AUTHORIZED_CHAT_ID || String(message.chat.id) !== String(TELEGRAM_AUTHORIZED_CHAT_ID)) return false;
+  try {
+    const res = await fetch(`${LOCAL_SERVER_URL}/api/job-status`);
+    const data = await res.json() as { status: string | null };
+    if (!data.status) return false;
+    await tgSendMessage(message.chat.id, data.status);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function pollLoop(): Promise<void> {
   let offset = await drainBacklogOnBoot();
   let backoffMs = 1000;
+  // Messages are still handled one at a time, in order — a burst queues
+  // through /api/chat's single-flight lock rather than racing — but the
+  // queue runs alongside polling, so new messages are seen while an earlier
+  // one is still being handled (see answerWithJobStatus).
+  let queue: Promise<void> = Promise.resolve();
+  let pending = 0;
 
   while (true) {
     try {
       const updates = await tgGetUpdates(offset, 30);
       for (const update of updates) {
         offset = update.update_id + 1;
-        if (update.message) {
-          // Processed sequentially, not fire-and-forget — a burst of
-          // messages should queue through /api/chat's existing single-
-          // flight lock one at a time, same as if they'd all come from the
-          // web UI in quick succession, rather than racing each other.
+        const message = update.message;
+        if (!message) continue;
+        if (pending > 0 && await answerWithJobStatus(message)) continue;
+        pending++;
+        queue = queue.then(async () => {
           try {
-            await handleMessage(update.message);
+            await handleMessage(message);
           } catch (e: any) {
             console.error("[telegram] Error handling message:", e.message);
+          } finally {
+            pending--;
           }
-        }
+        });
       }
       backoffMs = 1000;
     } catch (e: any) {
