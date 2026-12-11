@@ -131,11 +131,11 @@ Reply with exactly one word: YES or NO.`;
 // see?" never reached the camera). One word back; also replaces
 // routePrompt's SMALL/BIG choice (CHAT = small model, BIG = bigger model).
 // Look-ups (CAMERA, WEATHER, NEWS, SEARCH, RECALL, STATUS, HARDWARE,
-// MODELS, FACES) are decided by this alone. Actions that change something
-// (FACES actions, IMAGE, 3D) still need their keywords too — this only
+// MODELS, FACES, VOICES) are decided by this alone. Actions that change
+// something (FACES/VOICES actions, IMAGE, 3D) still need their keywords too — this only
 // confirms them. SETTINGS/MEMORY have their own checks; they're here so
 // those messages aren't forced into another label.
-export const INTENT_LABELS = ["CAMERA", "FACES", "WEATHER", "NEWS", "SEARCH", "RECALL", "STATUS", "HARDWARE", "MODELS", "IMAGE", "3D", "SETTINGS", "MEMORY", "BIG", "CHAT"] as const;
+export const INTENT_LABELS = ["CAMERA", "FACES", "VOICES", "WEATHER", "NEWS", "SEARCH", "RECALL", "STATUS", "HARDWARE", "MODELS", "IMAGE", "3D", "SETTINGS", "MEMORY", "BIG", "CHAT"] as const;
 export type Intent = typeof INTENT_LABELS[number];
 
 export function intentPrompt(opts: { message: string; tools: string; previousReply?: string; hasImage?: boolean }): string {
@@ -145,6 +145,7 @@ export function intentPrompt(opts: { message: string; tools: string; previousRep
 Pick the ONE label that fits the message best:
 CAMERA - who or what Noah's camera sees right now, or whether it recognises them ("who do you see?", "can you see me?", "is anyone there?", "do you recognise who's here?"). Taking a picture with it is CAMERA too ("take a picture", "what am I holding?")
 FACES - Noah's list of known faces: who it knows, learning, remembering or scanning a person's face for recognition ("scan my face", "remember Sarah's face"), naming a person who just appeared, forgetting a face
+VOICES - Noah recognising people by their voice: learning or forgetting someone's voice ("learn my voice", "forget Sam's voice"), whose voices it knows, or who is speaking ("do you recognise my voice?", "who's talking?")
 WEATHER - weather, temperature or forecast, anywhere
 NEWS - today's headlines or what's in the news generally
 SEARCH - needs up-to-date facts from the internet: results, scores, prices, release dates, recent events, opening times, anything that changes over time

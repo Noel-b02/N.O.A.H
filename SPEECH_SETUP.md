@@ -42,3 +42,36 @@ The speech service (`speech/server.py`) handles voice input (Whisper) and voice 
    This must print `True` for `KOKORO_USE_GPU=true` (in `speech/.env`) to actually do anything — if it prints `False`, Kokoro silently falls back to CPU with no error, it's just slower.
 
 Once installed, `server.ts` auto-starts this service itself (see `startSpeechService()`) — there's no separate "run the speech service" step.
+
+## Voice recognition (optional)
+
+Noah can tell who is speaking. It is off until you download one small model
+(26.5 MB, WeSpeaker ResNet34 trained on VoxCeleb2, CC-BY-4.0); speech-to-text
+and Noah's voice work either way.
+
+```powershell
+speech\venv\Scripts\python.exe speech\download_speaker_model.py
+```
+
+Then restart the speech service. It runs on the CPU (onnxruntime, already
+installed with Whisper), about half a second per recording, and needs no extra
+packages.
+
+- **Teach it:** say or type "learn my voice", then hold the mic and talk for
+  about 20 seconds. "Learn Sam's voice" works the same for someone else. "Forget
+  my voice" and "whose voices do you know?" do what they say.
+- **It also learns by itself:** when you talk to Noah and the camera sees exactly
+  one person, and knows who they are, the recording is added to that person's
+  voice. It's refused if the voice doesn't fit (it sounds like someone else, or
+  nothing like the person already learned), so a TV or someone off-camera can't
+  teach him the wrong voice. Needs the camera on; see `VISION_SETUP.md`.
+- **What it's used for:** Noah knows who asked, speaks to a recognised guest
+  rather than to you, and uses a recognised voice to work out who "my face"
+  means when the camera can't tell. It is for convenience, not security: a
+  recording of your voice can fool it, so nothing is locked behind it.
+- **Privacy:** only a list of 256 numbers per recording is kept
+  (`speech/voiceprints.json`, git-ignored), never the audio, and the file stays on
+  this PC. Telegram voice notes are never matched or learned from.
+- **Tuning:** every recording logs its scores (`[speech] Voice: best=...`).
+  `VOICE_MATCH_THRESHOLD` (default 0.45) and `VOICE_MATCH_MARGIN` (0.08) in
+  `speech/.env` set how sure it has to be.

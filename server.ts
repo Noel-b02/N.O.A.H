@@ -2165,22 +2165,119 @@ function selfIntroName(message: string): string | null {
   return m && !NOT_A_PERSON.test(m[1]) ? m[1] : null;
 }
 
+// --- Voices: who's speaking ---
+// The speech service works out who spoke each mic recording (a "voiceprint",
+// see speech/voiceprint.py) and hands back a clip id with the transcript. The
+// page then sends that transcript as an ordinary chat message, so the clip is
+// held here until the matching message arrives (same words, soon after).
+interface VoiceClip {
+  text: string;
+  clipId: string;
+  seconds: number;
+  // name only when the match is confident; best is the closest voice either way
+  speaker: { name: string | null; best: string | null; score: number; known_voices: number };
+  at: number;
+}
+let lastVoiceClip: VoiceClip | null = null;
+const VOICE_CLIP_FRESH_MS = 2 * 60 * 1000;
+const sameWords = (a: string, b: string) => a.trim().toLowerCase().replace(/\s+/g, " ") === b.trim().toLowerCase().replace(/\s+/g, " ");
+
+function takeVoiceClip(message: string): VoiceClip | null {
+  const clip = lastVoiceClip;
+  lastVoiceClip = null;
+  return clip && Date.now() - clip.at <= VOICE_CLIP_FRESH_MS && sameWords(clip.text, message) ? clip : null;
+}
+
+async function speechFetch(pathname: string, init?: RequestInit, timeoutMs = 4000): Promise<{ ok: boolean; status: number; data: any }> {
+  const res = await fetch(`${SPEECH_SERVICE_URL}${pathname}`, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+const jsonPost = (body: unknown): RequestInit => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+interface KnownVoice { name: string; samples: number; seconds: number; taught: number; learned: number }
+// null = the speech service isn't reachable; available false = no speaker model downloaded.
+async function knownVoices(): Promise<{ available: boolean; people: KnownVoice[] } | null> {
+  try {
+    const r = await speechFetch("/voiceprints");
+    return r.ok ? r.data : null;
+  } catch {
+    return null;
+  }
+}
+
+// "Learn my voice": the next few recordings are taught to this person until
+// there's about this much speech.
+let pendingVoiceEnrollment: { name: string; seconds: number; samples: number; createdAt: number } | null = null;
+let pendingVoiceForget: { name: string; createdAt: number } | null = null;
+const VOICE_ENROLL_TARGET_SECONDS = 20;
+const VOICE_ENROLL_EXPIRY_MS = 5 * 60 * 1000;
+
+// A voice command while the camera can see exactly one known person, and
+// only them, is a free lesson in what that person sounds like. The speech
+// service refuses it if the voice doesn't fit (it sounds like someone else, or
+// nothing like the person already learned), so someone talking off-camera or
+// a TV can't teach Noah the wrong voice. Quietly does nothing if the camera's
+// off, the latest frame had zero or several faces, or it's gone stale.
+const VOICE_LEARN_MAX_FRAME_AGE_SECONDS = 5;
+async function learnVoiceFromCamera(clip: VoiceClip): Promise<void> {
+  if (!isVisionEnabled()) return;
+  try {
+    const r = await visionFetch("/status", undefined, 1500);
+    const tick = r.ok ? r.data?.tick : null;
+    const who = tick?.identity;
+    if (!tick || tick.age > VOICE_LEARN_MAX_FRAME_AGE_SECONDS || tick.faces !== 1) return;
+    if (!who || who === "unknown" || who !== r.data.identity) return;
+    if (clip.speaker.name && clip.speaker.name.toLowerCase() !== who.toLowerCase()) {
+      console.log(`[voice] Camera sees ${who} but the voice sounds like ${clip.speaker.name} — not learning from it.`);
+      return;
+    }
+    const learned = await speechFetch("/voiceprints/learn", jsonPost({ clip_id: clip.clipId, name: who, source: "camera" }));
+    console.log(learned.data?.learned
+      ? `[voice] Learned ${who}'s voice from the camera (${learned.data.samples} samples).`
+      : `[voice] Not learning from this clip of ${who}: ${learned.data?.reason ?? learned.data?.detail ?? "unknown reason"}`);
+  } catch (err: any) {
+    console.log(`[voice] Camera learning skipped: ${err.message}`);
+  }
+}
+
+// "learn my voice" / "learn Sam's voice" / "teach you my voice" / "enrol me by voice".
+const VOICE_TEACH_PATTERN = /\b(?:learn|remember|memori[sz]e|enrol+|register|teach|train|save|get to know|record)\b[^.?!]{0,40}?\b(?:(my)|([A-Za-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+voice\b(?!\s+(?:settings?|speed|volume|pitch))/i;
+function voiceToTeach(message: string): string | null {
+  const m = message.match(VOICE_TEACH_PATTERN);
+  if (m) {
+    if (m[1]) return SELF;
+    if (!NOT_A_PERSON.test(m[2])) return tidyName(m[2]);
+  }
+  return /\b(?:enrol+|register)\s+me\b[^.?!]{0,20}\bvoice\b|\bvoice\s+(?:enrol+ment|training|registration)\b/i.test(message) ? SELF : null;
+}
+function voiceToForget(message: string): string | null {
+  const m = message.match(/\b(?:forget|delete|remove|erase|wipe|unlearn)\b[^.?!]{0,20}?\b(?:(my)|([A-Za-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+voice(?:print)?s?\b/i);
+  if (!m) return null;
+  if (m[1]) return SELF;
+  return NOT_A_PERSON.test(m[2]) ? null : tidyName(m[2]);
+}
+// "whose voices do you know?" / "do you recognise my voice?" / "who's speaking?"
+const VOICE_QUESTION_PATTERN = /\b(?:whose|which|what) voices\b|\bvoices (?:do |have )?you (?:know|recogni[sz]e|got|saved|learned)\b|\b(?:do|can) you (?:recogni[sz]e|know|tell)\b[^.?!]{0,25}\bvoice\b|\bwho(?:'s| is) (?:speaking|talking)\b|\bwhose voice\b|\brecogni[sz]e (?:me )?(?:by|from) (?:my )?voice\b/i;
+
 // Who "my face" / "me" means: whoever is talking, not always the owner —
 // a name they give, else whoever the camera recognises right now, else the
 // owner if the camera sees nobody. "?" when it's someone the camera
 // doesn't know ("?self": Noah asks their name instead of guessing).
-async function resolveSpeaker(message: string): Promise<string> {
+async function resolveSpeaker(message: string, voiceName: string | null = null): Promise<string> {
   const intro = selfIntroName(message);
   if (intro) return resolveKnownName(intro);
   try {
     const r = await visionFetch("/status", undefined, 1500);
     const identity = r.ok ? r.data?.identity : null;
-    if (identity === "unknown") return "?self";
+    // A face the camera doesn't know, or nobody in view: a recognised voice
+    // is the next best answer.
+    if (identity === "unknown") return voiceName ?? "?self";
     if (typeof identity === "string" && identity) return identity;
   } catch {
-    // camera off / service down — fall back to the owner
+    // camera off / service down — fall back to the voice, then the owner
   }
-  return ownerName() ?? "?self";
+  return voiceName ?? ownerName() ?? "?self";
 }
 
 // The vision service's error detail as text (it's an object for 409s).
@@ -3724,8 +3821,13 @@ app.post('/api/transcribe', express.raw({ type: '*/*', limit: '25mb' }), async (
       throw new Error(`Speech service returned ${response.status}: ${detail}`);
     }
 
-    const data = await response.json() as { text: string; language?: string };
-    res.json({ text: data.text });
+    const data = await response.json() as { text: string; language?: string; speaker?: VoiceClip["speaker"] & { clip_id: string; seconds: number } | null };
+    // Held for the chat message that follows. Telegram voice notes are the
+    // owner's phone, not the room's mic — not matched or learned from.
+    lastVoiceClip = data.speaker && req.headers['x-noah-source'] !== 'telegram'
+      ? { text: data.text, clipId: data.speaker.clip_id, seconds: data.speaker.seconds, speaker: data.speaker, at: Date.now() }
+      : null;
+    res.json({ text: data.text, speaker: data.speaker?.name ?? null });
   } catch (err: any) {
     console.error("Transcription failed:", err.message);
     res.status(500).json({ error: `Transcription failed: ${err.message}` });
@@ -4248,6 +4350,57 @@ app.post('/api/chat', async (req, res) => {
     // print survives unrelated small talk rather than being force-consumed.
   }
 
+  // --- Who just spoke? ---
+  const voiceClip = channel === "telegram" ? null : takeVoiceClip(message);
+  const voiceStep = (reply: string) => {
+    requestInFlight = false;
+    return res.json({ response: reply, hasProposedChanges: false });
+  };
+
+  // "Learn my voice" in progress: each recording goes to that person's voice
+  // until there's enough. Not added to the conversation — it's whatever they
+  // chose to read out.
+  if (pendingVoiceEnrollment) {
+    const enrol = pendingVoiceEnrollment;
+    const fresh = Date.now() - enrol.createdAt <= VOICE_ENROLL_EXPIRY_MS;
+    const stop = /^\s*(cancel|stop|never ?mind|forget it|skip|that'?s (enough|all))\b/i.test(message);
+    if (!fresh || !voiceClip || stop) {
+      pendingVoiceEnrollment = null;
+      if (fresh && stop) {
+        return voiceStep(enrol.samples > 0
+          ? `Okay, I'll stop there. I've kept what I heard of ${enrol.name}'s voice (about ${Math.round(enrol.seconds)} seconds).`
+          : `Okay — I won't learn ${enrol.name}'s voice after all.`);
+      }
+    } else {
+      try {
+        const r = await speechFetch("/voiceprints/learn", jsonPost({ clip_id: voiceClip.clipId, name: enrol.name, source: "enrol" }));
+        if (!r.ok) throw new Error(typeof r.data?.detail === "string" ? r.data.detail : `HTTP ${r.status}`);
+        if (!r.data.learned) {
+          const reason: string = r.data.reason ?? "";
+          if (reason.startsWith("sounds like")) {
+            return voiceStep(`That sounded just like ${r.data.sounds_like}, who I already know, so I didn't use it. Is that really ${enrol.name}? Keep going if so, or say "stop".`);
+          }
+          return voiceStep(reason === "too short"
+            ? "That was a bit short — say a little more."
+            : `I couldn't use that one (${reason || "unknown reason"}). Keep going.`);
+        }
+        enrol.samples++;
+        enrol.seconds += voiceClip.seconds;
+        if (enrol.seconds < VOICE_ENROLL_TARGET_SECONDS) {
+          return voiceStep(`Got it — about ${Math.round(enrol.seconds)} of ${VOICE_ENROLL_TARGET_SECONDS} seconds so far. Keep going.`);
+        }
+        pendingVoiceEnrollment = null;
+        console.log(`[voice] Taught ${enrol.name}'s voice: ${enrol.samples} clips, ${enrol.seconds.toFixed(0)}s`);
+        return voiceStep(`That's enough — I'll recognise ${enrol.name}'s voice from now on.` +
+          (isVisionEnabled() ? " And whenever the camera can see just you while you talk to me, I'll keep learning it, so I should get better at it." : ""));
+      } catch (err: any) {
+        pendingVoiceEnrollment = null;
+        return voiceStep(`I couldn't learn that: ${err.message}`);
+      }
+    }
+  }
+  if (voiceClip) void learnVoiceFromCamera(voiceClip);
+
   // Answer to "want me to remember that ...?" (see suggestMemoryFact).
   // Unlike a pending print, anything other than a clear yes/no drops the
   // suggestion — moving on to something else is taken as "no".
@@ -4332,6 +4485,87 @@ app.post('/api/chat', async (req, res) => {
   // BIG is "needs care/tools", not a different subject, so it doesn't veto.
   const intentAllows = (labels: Intent[], keywordsSay: boolean) => keywordsSay && (!intent || intent === "BIG" || labels.includes(intent));
 
+  // --- Voices: teach, forget, list, "who's speaking?" ---
+  // Like faces: keywords find a request that changes something and the 4B
+  // confirms it (it files "learn my voice" under VOICES, SETTINGS or MEMORY
+  // depending on the day); questions go by the 4B alone.
+  const voiceReply = (reply: string) => {
+    conversationHistory.push(`User${channelTag}: ${message}`);
+    conversationHistory.push(`Assistant${channelTag}: ${reply}`);
+    saveHistory();
+    requestInFlight = false;
+    return res.json({ response: reply, hasProposedChanges: false });
+  };
+  const VOICE_ACTION_LABELS: Intent[] = ["VOICES", "FACES", "CAMERA", "MEMORY", "SETTINGS", "CHAT"];
+  const voiceTeachTarget = intentAllows(VOICE_ACTION_LABELS, voiceToTeach(message) !== null) ? voiceToTeach(message) : null;
+  const voiceForgetTarget = intentAllows(VOICE_ACTION_LABELS, voiceToForget(message) !== null) ? voiceToForget(message) : null;
+  const voiceQuestion = !voiceTeachTarget && !voiceForgetTarget && !hasAttachedImage
+    && (intent ? intent === "VOICES" : VOICE_QUESTION_PATTERN.test(message));
+  const voiceOwnerOrName = (target: string) => (ownerName()?.toLowerCase() === target.toLowerCase() ? "your" : `${target}'s`);
+
+  if (pendingVoiceForget) {
+    const pending = pendingVoiceForget;
+    pendingVoiceForget = null;
+    const fresh = Date.now() - pending.createdAt <= PENDING_MEMORY_EXPIRY_MS;
+    if (fresh && MEMORY_YES_PATTERN.test(message)) {
+      try {
+        const r = await speechFetch(`/voiceprints/${encodeURIComponent(pending.name)}`, { method: "DELETE" });
+        return voiceReply(r.data?.forgotten ? `Done — I've forgotten ${voiceOwnerOrName(pending.name)} voice.` : `I don't have a saved voice for ${pending.name} any more.`);
+      } catch {
+        return voiceReply("I couldn't reach the speech service to do that.");
+      }
+    }
+    if (fresh && MEMORY_NO_PATTERN.test(message)) return voiceReply(`Okay, I'll keep ${pending.name}'s voice.`);
+  }
+
+  if (voiceTeachTarget || voiceForgetTarget || voiceQuestion) {
+    const voices = await knownVoices();
+    if (!voices) return voiceReply("I can't reach the speech service, so I can't do anything with voices right now.");
+    if (!voices.available) {
+      return voiceReply("Voice recognition isn't set up yet — the speaker model hasn't been downloaded. SPEECH_SETUP.md has the one command that does it.");
+    }
+    const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+    if (voiceTeachTarget) {
+      if (channel === "telegram") return voiceReply("Voices are learned through the microphone on the PC — ask me there.");
+      const name = voiceTeachTarget === SELF ? await resolveSpeaker(message, voiceClip?.speaker.name ?? null) : voiceTeachTarget;
+      if (name.startsWith("?")) {
+        return voiceReply(`I'm not sure who you are. Say "learn Sam's voice" with the name, or tell me your name first.`);
+      }
+      const existing = voices.people.find(p => p.name.toLowerCase() === name.toLowerCase());
+      pendingVoiceEnrollment = { name: existing?.name ?? name, seconds: 0, samples: 0, createdAt: Date.now() };
+      return voiceReply(`Okay — hold the mic button and talk to me for about ${VOICE_ENROLL_TARGET_SECONDS} seconds${voiceTeachTarget === SELF ? "" : `, as ${name}`}, and I'll learn ${voiceOwnerOrName(name)} voice. ` +
+        `Anything works: read something out, tell me about your day. A few sentences at a time is best. I'll say when I've got enough.` +
+        (existing ? ` (I already have ${plural(existing.samples, "sample")} of ${voiceOwnerOrName(name)} voice; this adds to them.)` : ""));
+    }
+
+    if (voiceForgetTarget) {
+      const name = voiceForgetTarget === SELF ? await resolveSpeaker(message, voiceClip?.speaker.name ?? null) : voiceForgetTarget;
+      const match = voices.people.find(p => p.name.toLowerCase() === name.toLowerCase());
+      if (!match) return voiceReply(name.startsWith("?") ? "I'm not sure whose voice you mean." : `I don't have a saved voice for ${name}.`);
+      pendingVoiceForget = { name: match.name, createdAt: Date.now() };
+      return voiceReply(`Forget ${match.name}'s voice? That deletes all ${plural(match.samples, "sample")} and can't be undone.`);
+    }
+
+    // A question. Spoken: say who that sounded like. Either way: who I know.
+    const list = voices.people.map(p => `${p.name} (${p.taught > 0 ? `${plural(p.taught, "sample")} taught` : ""}${p.taught > 0 && p.learned > 0 ? ", " : ""}${p.learned > 0 ? `${p.learned} learned from the camera` : ""})`);
+    const listText = list.length <= 1 ? list[0] ?? "" : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+    const known = voices.people.length === 0
+      ? `I don't know anyone's voice yet. Say "learn my voice" and talk to me for about ${VOICE_ENROLL_TARGET_SECONDS} seconds.`
+      : `I know ${plural(voices.people.length, "voice")}: ${listText}.`;
+    if (voiceClip && voices.people.length > 0) {
+      const sp = voiceClip.speaker;
+      const heard = sp.name
+        ? `That sounded like ${sp.name}.`
+        : sp.best ? `I don't recognise that voice — the closest I know is ${sp.best}, but not close enough to say.` : "I don't recognise that voice.";
+      return voiceReply(`${heard} ${known}`);
+    }
+    if (!voiceClip && voices.people.length > 0 && /\b(my|me|speaking|talking|this)\b/i.test(message)) {
+      return voiceReply(`I can only tell by ear when you speak to me with the mic. ${known}`);
+    }
+    return voiceReply(known + (isVisionEnabled() ? "" : " (The camera's off, so I'm not picking up new ones on my own.)"));
+  }
+
   // --- Faces: enrol, name, list, forget ---
   // Answered before anything else reads the message: "remember this face",
   // "forget Sarah's face" and "that's Sarah" would otherwise be taken as
@@ -4353,7 +4587,7 @@ app.post('/api/chat', async (req, res) => {
   const keywordLiveTarget = liveEnrollTarget(message);
   const rawLiveTarget = intentAllows(["FACES", "CAMERA"], keywordLiveTarget !== null) ? keywordLiveTarget : null;
   const liveTarget = rawLiveTarget === SELF
-    ? (channel === "telegram" ? ownerName() ?? "?" : await resolveSpeaker(message))
+    ? (channel === "telegram" ? ownerName() ?? "?" : await resolveSpeaker(message, voiceClip?.speaker.name ?? null))
     : rawLiveTarget;
   const faceEnrollName = hasAttachedImage
     ? (intentAllows(["FACES", "CAMERA", "MEMORY", "IMAGE"], ENROLL_FACE_TRIGGER_PATTERN.test(message)) ? extractEnrollName(message) : null) ?? (liveTarget && !liveTarget.startsWith("?") ? liveTarget : null)
@@ -4444,7 +4678,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     const forgetName = rawForget === SELF
-      ? (channel === "telegram" ? ownerName() ?? "?self" : await resolveSpeaker(message))
+      ? (channel === "telegram" ? ownerName() ?? "?self" : await resolveSpeaker(message, voiceClip?.speaker.name ?? null))
       : rawForget;
     if (forgetName === "?self") return faceReply("I don't recognise your face, so there's nothing of yours to forget.");
     if (forgetName) {
@@ -5051,6 +5285,14 @@ app.post('/api/chat', async (req, res) => {
   // consistent choice here, not a workaround.
   const mcpInstructions = isPlainChatTurn ? getMcpToolsDescription() : "";
 
+  // Said aloud by someone other than the owner (recognised by voice): talk
+  // to them, not to the owner. Silent for the owner and for voices Noah
+  // doesn't know — a missed match shouldn't make him treat the owner as a guest.
+  const voiceOwner = ownerName();
+  const voiceContext = voiceClip?.speaker.name && voiceOwner && voiceClip.speaker.name.toLowerCase() !== voiceOwner.toLowerCase()
+    ? `This message was spoken aloud, and voice recognition says the speaker is ${voiceClip.speaker.name}, not ${voiceOwner}. Talk to ${voiceClip.speaker.name}; don't assume what you know about ${voiceOwner} applies to them.\n\n`
+    : "";
+
   const metaSystemInstruction = (
 
     `Today's date is ${new Date().toDateString()}. Use this as "today" for any date-relative reasoning or search queries — do not assume a different year from training data.\n\n` +
@@ -5062,6 +5304,7 @@ app.post('/api/chat', async (req, res) => {
     `CURRENT MEMORY is provided for reference.\n` +
     `Do not copy it into personality.txt.\n` +
     `Only modify memory.json when the user's requested modification target is memory.json.\n\n`+
+    voiceContext +
     `The information in CURRENT MEMORY contains persistent facts and should be treated as true unless the user explicitly corrects them.\n\n` +
     // Saving facts happens outside this reply (an explicit "remember ..."
     // draft, or the ask-first offer appended after it) — without this the
