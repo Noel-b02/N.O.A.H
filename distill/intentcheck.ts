@@ -39,6 +39,8 @@ const CASES: C[] = [
   { m: "forget Joshua's face", want: "FACES" },
   { m: "that's my brother Joshua", want: "FACES", prev: "Someone I don't recognize just showed up." },
   { m: "can you learn what my girlfriend looks like?", want: "FACES" },
+  { m: "No, you can definitely recognise faces, that's why you asked me to scan my face so you could recognise me", want: "CHAT" },
+  { m: "I gave you facial recognition so you know who I am when I walk in", want: "CHAT" },
   // VOICES
   { m: "learn my voice", want: "VOICES" },
   { m: "can you learn Sam's voice?", want: "VOICES" },

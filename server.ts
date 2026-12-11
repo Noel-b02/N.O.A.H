@@ -2103,6 +2103,7 @@ const tidyName = (name: string) => name.trim().split(/\s+/).map(w => w[0].toUppe
 // with no name given, SELF for "my face" / "me" (whoever is talking — see
 // resolveSpeaker), or null if it isn't a face-scan request.
 function liveEnrollTarget(message: string): string | null {
+  if (NOT_A_REQUEST.test(message)) return null;
   // "scan my face for a 3D print" is a 3D job, not face recognition.
   if (/\b(3d|mesh|model|print(ing|er)?|stl|bust|sculpt\w*|fusion)\b/i.test(message)) return null;
   let m = message.match(/\b(?:scan|remember|learn|enrol+|register|memori[sz]e|save|rescan|re-scan|redo)\s+(?:(my|his|her|their)|([a-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+face\b/i);
@@ -2131,6 +2132,7 @@ const FACE_LIST_PATTERN = /\b(whose faces|which faces|what faces|who (can|do) yo
 
 // "forget Sarah's face" / "delete my face" / "remove Joshua from face recognition"
 function faceToForget(message: string): string | null {
+  if (NOT_A_REQUEST.test(message)) return null;
   const m = message.match(/\b(?:forget|delete|remove|erase|wipe)\s+(?:(my)|([a-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+face\b/i)
     ?? message.match(/\b(?:forget|delete|remove|erase|wipe)\s+()([a-z][\w'-]*)\s+from\s+(?:face recognition|your faces|the faces|facial recognition)\b/i);
   if (!m) return null;
@@ -2419,11 +2421,18 @@ async function runAdminCommand(cmd: AdminCommand, channel: string | undefined, s
 // "learn my voice" / "learn Sam's voice" / "teach you my voice" / "enrol me by voice".
 const VOICE_TEACH_PATTERN = /\b(?:learn|remember|memori[sz]e|enrol+|register|teach|train|save|get to know|record)\b[^.?!]{0,40}?\b(?:(my)|([A-Za-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+voice\b(?!\s+(?:settings?|speed|volume|pitch))/i;
 // "No, you do have voice recognition, that's why you asked me to talk for 20
-// seconds so you can learn my voice": explaining or arguing about it, not
-// asking for it. The phrase "learn my voice" is in there, but nothing should start.
-const VOICE_NOT_A_REQUEST = /\bso (?:that )?you can\b|\bthat'?s why\b|\bwhy you\b|\byou (?:asked|told|said|wanted|made|did|were)\b|\byou(?:'ve| already| definitely)\b|\byou have(?! to)\b/i;
+// seconds so you can learn my voice" (or "...scan my face so you can recognise
+// me"): explaining or arguing about it, not asking for it. The phrase is in
+// there, but nothing should start.
+const NOT_A_REQUEST = /\bso (?:that )?you can\b|\bthat'?s why\b|\bwhy you\b|\byou (?:asked|told|said|wanted|made|did|were)\b|\byou(?:'ve| already| definitely)\b|\byou have(?! to)\b/i;
+// The 4B sometimes files a plain statement ("I gave you facial recognition so
+// you know who I am") under FACES or VOICES. The canned lists are only for
+// questions and commands: no question mark, and not starting like a request.
+const REQUEST_START = /^\s*(?:(?:please|hey|ok|okay|noah)[ ,]+)*(?:can|could|would|will|do|does|did|is|are|am|who|whose|what|which|how|where|why|tell|show|list|give|let|learn|scan|remember|forget|enrol|teach|start|stop|delete|remove)\b|^\s*(?:i(?:'d| would)? (?:like|want|wanna|need) to know|i wonder|i was wondering|i'm curious)\b/i;
+const isOnlyAStatement = (message: string) => !message.includes("?") && !REQUEST_START.test(message);
+const notAskingForAList = (message: string) => NOT_A_REQUEST.test(message) || isOnlyAStatement(message);
 function voiceToTeach(message: string): string | null {
-  if (VOICE_NOT_A_REQUEST.test(message)) return null;
+  if (NOT_A_REQUEST.test(message)) return null;
   const m = message.match(VOICE_TEACH_PATTERN);
   if (m) {
     if (m[1]) return SELF;
@@ -2432,7 +2441,7 @@ function voiceToTeach(message: string): string | null {
   return /\b(?:enrol+|register)\s+me\b[^.?!]{0,20}\bvoice\b|\bvoice\s+(?:enrol+ment|training|registration)\b/i.test(message) ? SELF : null;
 }
 function voiceToForget(message: string): string | null {
-  if (VOICE_NOT_A_REQUEST.test(message)) return null;
+  if (NOT_A_REQUEST.test(message)) return null;
   const m = message.match(/\b(?:forget|delete|remove|erase|wipe|unlearn)\b[^.?!]{0,20}?\b(?:(my)|([A-Za-z][\w'-]*(?:\s[A-Z][\w'-]*)?)'s)\s+voice(?:print)?s?\b/i);
   if (!m) return null;
   if (m[1]) return SELF;
@@ -4693,7 +4702,7 @@ app.post('/api/chat', async (req, res) => {
   const VOICE_ACTION_LABELS: Intent[] = ["VOICES", "FACES", "CAMERA", "MEMORY", "SETTINGS", "CHAT"];
   const voiceTeachTarget = intentAllows(VOICE_ACTION_LABELS, voiceToTeach(message) !== null) ? voiceToTeach(message) : null;
   const voiceForgetTarget = intentAllows(VOICE_ACTION_LABELS, voiceToForget(message) !== null) ? voiceToForget(message) : null;
-  const voiceQuestion = !voiceTeachTarget && !voiceForgetTarget && !hasAttachedImage && !VOICE_NOT_A_REQUEST.test(message)
+  const voiceQuestion = !voiceTeachTarget && !voiceForgetTarget && !hasAttachedImage && (VOICE_QUESTION_PATTERN.test(message) || !notAskingForAList(message))
     && (intent ? intent === "VOICES" : VOICE_QUESTION_PATTERN.test(message));
   const voiceOwnerOrName = (target: string) => (ownerName()?.toLowerCase() === target.toLowerCase() ? "your" : `${target}'s`);
 
@@ -4865,7 +4874,7 @@ app.post('/api/chat', async (req, res) => {
     // one of the actions below ("can you learn what my girlfriend looks
     // like?" gets the list plus how to add someone).
     const facesQuestion = intent
-      ? intent === "FACES" && !rawLiveTarget && !rawForget && !looksLikeFaceEnrollRequest && !stranger
+      ? intent === "FACES" && !rawLiveTarget && !rawForget && !looksLikeFaceEnrollRequest && !stranger && (FACE_LIST_PATTERN.test(message) || !notAskingForAList(message))
       : FACE_LIST_PATTERN.test(message);
     if (facesQuestion) {
       const faces = enrolledFaces();
