@@ -3262,6 +3262,36 @@ function cleanupTempFiles(paths: (string | null | undefined)[]): void {
   }
 }
 
+// The cleanup above misses what has to outlive its request (a sliced print
+// file waiting to be sent) and anything left when a request fails part-way.
+// Those are cleared once they're a week old.
+const TMP_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+
+function pruneOldTempFiles(): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(IMAGE23D_TMP_DIR);
+  } catch {
+    return; // nothing has been made yet
+  }
+  let removed = 0;
+  for (const name of names) {
+    const file = path.join(IMAGE23D_TMP_DIR, name);
+    if (pendingPrintJob?.gcodePath === file) continue;
+    try {
+      const info = fs.statSync(file);
+      if (!info.isFile() || Date.now() - info.mtimeMs < TMP_KEEP_MS) continue;
+      fs.rmSync(file, { force: true });
+      removed++;
+    } catch {
+      // in use or already gone: the next pass will see
+    }
+  }
+  if (removed) console.log(`[cleanup] removed ${removed} working file(s) more than a week old`);
+}
+pruneOldTempFiles();
+setInterval(pruneOldTempFiles, 24 * 60 * 60 * 1000).unref();
+
 async function downloadImageToFile(imageUrl: string, destPath: string): Promise<boolean> {
   try {
     // Some image hosts reject requests with no browser-like User-Agent
