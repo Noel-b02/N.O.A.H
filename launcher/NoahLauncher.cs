@@ -3,6 +3,7 @@
 // scripts/ensure-*.ts), starts the server, opens the UI once it's ready, and
 // on Quit shuts Noah down gracefully (same Ctrl+C path as a terminal, so the
 // session still gets archived and the speech/vision services get stopped).
+// Closing Noah's window quits too.
 //
 // Built with the C# compiler that ships with Windows (see build.ps1), so it
 // has no install requirements. Kept to C# 5 syntax for that reason.
@@ -95,6 +96,11 @@ namespace Noah
         bool openWhenReady;
         string state = "starting";
         int pollInFlight;
+        readonly System.Windows.Forms.Timer windowTimer;
+        bool watchWindow;            // an app window has been asked for
+        IntPtr uiWindow;             // that window, once it has appeared
+        int windowMisses;
+        bool quitting;
 
         public TrayApp(bool background)
         {
@@ -165,6 +171,11 @@ namespace Noah
             pollTimer.Tick += delegate { Poll(); };
             pollTimer.Start();
 
+            windowTimer = new System.Windows.Forms.Timer();
+            windowTimer.Interval = 1500;
+            windowTimer.Tick += delegate { CheckWindow(); };
+            windowTimer.Start();
+
             // Listen for `Noah.exe --quit` from another process.
             EventWaitHandle quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName);
             Thread quitListener = new Thread(delegate ()
@@ -234,6 +245,7 @@ namespace Noah
                 {
                     if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
                     SetForegroundWindow(existing);
+                    watchWindow = true;
                     return;
                 }
 
@@ -249,6 +261,7 @@ namespace Noah
                 ProcessStartInfo psi = new ProcessStartInfo(edge, args);
                 psi.UseShellExecute = false;
                 Process.Start(psi);
+                watchWindow = true;
             }
             catch (Exception ex)
             {
@@ -317,6 +330,24 @@ namespace Noah
             return IntPtr.Zero;
         }
 
+        // Closing Noah's window quits Noah. Nothing happens until a window has
+        // actually been seen, so a background start (Start with Windows) stays in
+        // the tray until it has been opened. A Noah started somewhere else is
+        // left alone, and a plain browser tab can't be watched.
+        void CheckWindow()
+        {
+            if (!watchWindow || quitting || external) return;
+            if (uiWindow != IntPtr.Zero && IsWindow(uiWindow)) { windowMisses = 0; return; }
+
+            IntPtr found = FindUiWindow();
+            if (found != IntPtr.Zero) { uiWindow = found; windowMisses = 0; return; }
+            if (uiWindow == IntPtr.Zero) return;       // still on its way up
+            if (++windowMisses < 2) return;            // gone twice running, not a blink
+
+            Log("launcher: Noah's window was closed - quitting.");
+            Quit();
+        }
+
         const int SW_RESTORE = 9;
         const uint WM_CLOSE = 0x0010;
         [DllImport("user32.dll")]
@@ -327,6 +358,8 @@ namespace Noah
         static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")]
         static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        static extern bool IsWindow(IntPtr hWnd);
 
         // The .ico is embedded as a resource (see build.ps1) so we can ask for the
         // small-icon size directly — the exe's associated icon is always 32px,
@@ -587,7 +620,7 @@ namespace Noah
             Thread t = new Thread(delegate ()
             {
                 StopServer();
-                ui.Post(delegate { busy = false; openWhenReady = false; StartAll(); }, null);
+                ui.Post(delegate { busy = false; openWhenReady = false; if (!quitting) StartAll(); }, null);
             });
             t.IsBackground = true;
             t.Start();
@@ -595,6 +628,10 @@ namespace Noah
 
         void Quit()
         {
+            if (quitting) return;
+            quitting = true;
+            windowTimer.Stop();
+
             // Close Noah's app window too — otherwise it's left open on a dead page.
             // (Only when we own the server; a dev-terminal Noah keeps running.)
             if (!external)
