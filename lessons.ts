@@ -6,7 +6,7 @@
 // a message is read: the admin checks and keyword guards are untouched.
 //
 // Kept in lessons.json (git-ignored: it holds the user's own words).
-import * as fs from "fs";
+import { writeFileSafely, loadJsonSafely } from "./storage";
 
 export interface Lesson {
   message: string;
@@ -52,13 +52,13 @@ export function lessonLine(l: Lesson): string {
 export function lessonStore(file = "lessons.json") {
   const load = (): Lesson[] => {
     try {
-      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      const { data } = loadJsonSafely(file);
       return Array.isArray(data) ? data.filter(l => l && typeof l.message === "string" && typeof l.wrong === "string" && typeof l.right === "string") : [];
     } catch {
       return [];
     }
   };
-  const save = (all: Lesson[]) => fs.writeFileSync(file, JSON.stringify(all, null, 2));
+  const save = (all: Lesson[]) => writeFileSafely(file, JSON.stringify(all, null, 2));
 
   return {
     all: load,

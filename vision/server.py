@@ -119,8 +119,11 @@ def load_known_faces():
 
 
 def save_known_faces(faces):
-    with open(FACES_FILE, "w") as f:
+    # write beside it and swap, so a crash mid-save can't lose the enrolled faces
+    tmp = FACES_FILE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(faces, f)
+    os.replace(tmp, FACES_FILE)
 
 
 known_faces = load_known_faces()

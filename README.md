@@ -24,7 +24,10 @@ to a third-party API by default.
 ## What it does
 
 - **Chat**, with a configurable personality (`personality.txt`) and
-  persistent conversation memory/recall across sessions.
+  persistent conversation memory/recall across sessions. Whole conversations are
+  kept (in `memories/`, on your PC), and `memory.json` is copied to
+  `memories/backups/` before each change; if it can't be read, the last good
+  copy is put back.
 - **Web search**, via a self-hosted SearXNG instance — no external search
   API or key required.
 - **Voice**: speech-to-text (Whisper) for input, text-to-speech (Kokoro) for
