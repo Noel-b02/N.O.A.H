@@ -16,10 +16,11 @@ cd N.O.A.H
 powershell -ExecutionPolicy Bypass -File setup.ps1
 ```
 
-The script checks your PC, gets chat working, then asks about voice, camera,
-web search, pictures and a desktop shortcut. It's safe to run again, to add
-something you skipped or to repair a half-finished install. Add `-DryRun` to
-see what it would do without changing anything.
+The script checks your PC and says which edition suits your graphics card, gets
+chat working, then asks about voice, camera, web search, pictures and a desktop
+shortcut. It's safe to run again, to add something you skipped or to repair a
+half-finished install. Add `-DryRun` to see what it would do without changing
+anything.
 
 The rest of this page is the same steps by hand.
 
