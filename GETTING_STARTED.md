@@ -5,6 +5,24 @@ subsystem has its own detailed setup doc (linked below) — this page is the
 order to do them in, plus the one step none of them cover: actually
 installing Ollama and pulling the models Noah expects.
 
+## Quick setup (Windows)
+
+Install Node.js, [Ollama](https://ollama.com/download) and, for voice or
+pictures, Python 3.12. Then:
+
+```powershell
+git clone https://github.com/Noel-b02/N.O.A.H.git
+cd N.O.A.H
+powershell -ExecutionPolicy Bypass -File setup.ps1
+```
+
+The script checks your PC, gets chat working, then asks about voice, camera,
+web search, pictures and a desktop shortcut. It's safe to run again, to add
+something you skipped or to repair a half-finished install. Add `-DryRun` to
+see what it would do without changing anything.
+
+The rest of this page is the same steps by hand.
+
 ## What's required vs optional
 
 Only **Ollama** is required to get a working chat assistant. Everything
@@ -28,7 +46,7 @@ If you just want to try the chat assistant, you can skip straight to
 ## 1. Prerequisites
 
 - **Node.js** 20+ (built and tested on 24)
-- **Python** 3.10+ (each subsystem below gets its own separate venv)
+- **Python** 3.12 (each subsystem below gets its own separate venv)
 - **[Ollama](https://ollama.com/download)** — install it, then confirm it
   works: `ollama --version`
 - An **NVIDIA GPU** if you want any of the optional subsystems at a usable

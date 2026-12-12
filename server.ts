@@ -905,7 +905,7 @@ fetch(OLLAMA_URL, {
 }).catch(() => {});
 
 // --- Speech service (Whisper + Kokoro) auto-start ---
-const SPEECH_SERVICE_DIR = process.env.SPEECH_SERVICE_DIR ?? path.join(process.cwd(), "speech");
+const SPEECH_SERVICE_DIR = process.env.SPEECH_SERVICE_DIR || path.join(process.cwd(), "speech");
 const SPEECH_SERVICE_PORT = process.env.SPEECH_SERVICE_PORT ?? "5001";
 const SPEECH_SERVICE_AUTOSTART = (process.env.SPEECH_SERVICE_AUTOSTART ?? "true").toLowerCase() !== "false";
 
@@ -996,7 +996,7 @@ function stopSpeechService(): void {
 // an on-demand mic, and this repo is public — nobody who clones it should
 // get a webcam silently activated by an unrelated git pull + restart. See
 // VISION_SETUP.md.
-const VISION_SERVICE_DIR = process.env.VISION_SERVICE_DIR ?? path.join(process.cwd(), "vision");
+const VISION_SERVICE_DIR = process.env.VISION_SERVICE_DIR || path.join(process.cwd(), "vision");
 const VISION_SERVICE_PORT = process.env.VISION_SERVICE_PORT ?? "5002";
 const VISION_SERVICE_AUTOSTART = (process.env.VISION_SERVICE_AUTOSTART ?? "false").toLowerCase() === "true";
 

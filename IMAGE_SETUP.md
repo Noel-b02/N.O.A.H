@@ -29,7 +29,7 @@ Noah looks for `image23d\venv`. An older install with the environment inside
 ## 2. First use downloads the models
 
 - **Pictures and photo restyling:** `stabilityai/stable-diffusion-xl-base-1.0`
-  (~7GB).
+  (~14GB).
 - **Dynamic poses** (used by 3D generation): also
   `thibaud/controlnet-openpose-sdxl-1.0` (~2.4GB).
 
