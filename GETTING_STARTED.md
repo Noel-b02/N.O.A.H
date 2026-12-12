@@ -139,12 +139,14 @@ with Windows — nothing to install). Running it does what `npm run dev` does �
 starts Ollama and SearXNG if needed, starts the server, and opens the UI once
 it's ready — from a tray icon. The UI opens in its own standalone window
 (Microsoft Edge's app mode with a dedicated profile, so no tabs/address bar
-and its mic/camera permissions are separate from normal browsing); closing
-that window leaves Noah running in the tray, and launching again brings the
-window back. Right-click the icon for Open / Open in browser / View log /
-Restart / Start with Windows / Quit. Quit shuts Noah down the same way
-Ctrl+C does (archives the session, stops the speech and vision services), and
-`Noah.exe --quit` asks a running copy to quit. Output goes to `logs/noah.log`.
+and its mic/camera permissions are separate from normal browsing). Closing
+that window quits Noah, camera and all; minimise it to leave Noah running (so
+Telegram messages still get answered). With "Start with Windows", Noah waits in
+the tray until you open the window. Right-click the icon for Open / Open in
+browser / View log / Restart / Start with Windows / Quit. Quitting shuts Noah
+down the same way Ctrl+C does (archives the session, stops the speech and
+vision services), and `Noah.exe --quit` asks a running copy to quit. Output
+goes to `logs/noah.log`.
 If Noah is already running (say, from a dev terminal), the launcher just
 opens the UI instead of starting a second copy.
 
