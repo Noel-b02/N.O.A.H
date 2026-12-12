@@ -221,6 +221,30 @@ export function parseIntent(raw: string): Intent | null {
   return m ? m[1] as Intent : null;
 }
 
+// The subject of a question about past talk, as a short phrase, for searching
+// by meaning ("what did I tell you about my job?" -> "my job").
+export function recallSubjectPrompt(message: string): string {
+  return `The user is asking what was said in earlier conversations. Reply with only the subject they are asking about, as a short phrase, without the question around it and without dates. If there is no particular subject, reply NONE.
+
+"what did I tell you about my job last week?" -> my job
+"did I mention Amy's visit before?" -> Amy visiting
+"do you remember where we said we'd go on holiday?" -> where to go on holiday
+"what did we talk about yesterday?" -> NONE
+
+User message: ${JSON.stringify(message)}
+Subject:`;
+}
+
+// Searching by meaning returns the nearest conversations even when none is
+// about the subject, so the chat model reads them and says which ones are.
+export function recallFilterPrompt(subject: string, excerpts: string[]): string {
+  return `Which of these old conversation excerpts are about: ${JSON.stringify(subject)}?
+
+${excerpts.map((e, i) => `[${i + 1}] ${e}`).join("\n\n")}
+
+Count an excerpt only if the user or Noah actually talks about that subject in it, even in different words. Reply with the numbers of those excerpts separated by commas, or NONE if not one of them is about it. Reply with nothing else.`;
+}
+
 // "Did I mention Amy's visit before?" -> "Amy": the one word to look for in
 // old conversations. Matched as plain text, so one specific word (a name
 // or a noun, singular) finds far more than a whole phrase would.

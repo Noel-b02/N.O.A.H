@@ -28,6 +28,8 @@ to a third-party API by default.
   kept (in `memories/`, on your PC), and `memory.json` is copied to
   `memories/backups/` before each change; if it can't be read, the last good
   copy is put back.
+  Asking about an old chat searches by meaning as well as by word ("my job"
+  finds talk about work), using the local embedding model.
 - **Web search**, via a self-hosted SearXNG instance — no external search
   API or key required.
 - **Voice**: speech-to-text (Whisper) for input, text-to-speech (Kokoro) for

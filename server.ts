@@ -11,10 +11,11 @@ import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSumm
 import { webSearch, WebSearchResult } from './search';
 import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
-import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, Intent } from "./backgroundPrompts";
+import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
+import { createRecall } from './recall';
 
 dotenv.config();
 
@@ -1963,6 +1964,64 @@ async function getEmbedding(text: string): Promise<number[]> {
   const data = await res.json();
   return data.embedding;
 }
+
+// --- Search by meaning (recall.ts) ---
+// "What did I tell you about my job?" finds a chat that only said "work". The
+// embedding model picks the nearest exchanges, then the chat model keeps the
+// ones that really are about it (nearness alone can't tell: an unrelated
+// question still has a "nearest" chat).
+const RECALL_INDEX_FILE = "memories/recall-index.json"; // numbers only; git-ignored
+// Questions about the past, and old "I have no record" replies, would only
+// crowd out the talk they're asking about.
+const PAST_QUESTION_PATTERN = /\b(?:what|when) did (?:i|we|you)\b|\b(?:did|have|do) (?:i|we|you)\b[^.?!]{0,20}\b(?:tell|told|mention(?:ed)?|say|said|talk(?:ed)?|speak|spoke|discuss(?:ed)?|remember)\b|\bwhat were we (?:talking|discussing)\b/i;
+const recall = createRecall({
+  file: RECALL_INDEX_FILE,
+  model: EMBEDDING_MODEL,
+  embed: async texts => {
+    const res = await fetch(EMBEDDINGS_URL.replace(/\/api\/embeddings$/, "/api/embed"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: EMBEDDING_MODEL, input: texts }),
+      signal: AbortSignal.timeout(60000),
+    });
+    if (!res.ok) throw new Error(`embedding failed: HTTP ${res.status} ${await res.text().catch(() => "")}`.trim());
+    return (await res.json() as { embeddings: number[][] }).embeddings;
+  },
+  skip: line => line.startsWith("User")
+    ? RECALL_TRIGGER_PATTERN.test(line) || (PAST_QUESTION_PATTERN.test(line) && /\?\s*$/.test(line))
+    : STALE_NO_MEMORY_REPLY_PATTERN.test(line),
+});
+
+// Every archived conversation, plus the part of this one that's too old to be
+// in the prompt any more (it gets the last 20 lines).
+function recallSessions(channel: "telegram" | null = null): { date: string; lines: string[] }[] {
+  const archived = listArchiveFiles().map(f => loadArchive(f)).filter((s): s is ArchivedSession => s !== null)
+    .map(s => ({ date: s.archivedAt, lines: s.messages }));
+  const all = [...archived, { date: toLocalISOString(new Date()), lines: conversationHistory.slice(0, -20) }];
+  return channel ? all.map(s => ({ ...s, lines: s.lines.filter(l => l.includes("(Telegram)")) })) : all;
+}
+
+async function recallByMeaning(question: string, channel: "telegram" | null) {
+  const raw = await callOllamaModel(recallSubjectPrompt(question), 16, CHAT_MODEL, 30000, 0);
+  const subject = raw.trim().split("\n")[0].replace(/^["']+|["'.?]+$/g, "").trim();
+  if (!subject || /^none$/i.test(subject)) return { subject: "", found: [] };
+  const nearest = await recall.search(subject, recallSessions(channel), { floor: 0.3, margin: 1, max: 10 });
+  if (nearest.length === 0) return { subject, found: [] };
+  const verdict = await callOllamaModel(recallFilterPrompt(subject, nearest.map(n => n.lines.join(" | ").slice(0, 500))), 30, CHAT_MODEL, 30000, 0);
+  const picked = [...new Set((verdict.match(/\d+/g) ?? []).map(Number))].filter(n => n >= 1 && n <= nearest.length).sort((a, b) => a - b);
+  console.log(`[recall] by meaning: "${subject}" — ${picked.length} of the ${nearest.length} nearest exchanges are about it`);
+  // a common subject can match them all: the six closest are plenty
+  const best = picked.map(n => nearest[n - 1]).sort((a, b) => b.score - a.score).slice(0, 6);
+  return { subject, found: best.sort((a, b) => a.date.localeCompare(b.date)) };
+}
+
+// Index in the background after start-up, so the first question doesn't wait
+// for it. Without the embedding model, recall goes by words as before.
+setTimeout(() => {
+  recall.index(recallSessions())
+    .then(r => console.log(`[recall] index ready: ${r.total} exchanges (${r.added} new, ${r.removed} dropped)`))
+    .catch(err => console.log(`[recall] search by meaning unavailable: ${err.message} (run "ollama pull ${EMBEDDING_MODEL}")`));
+}, 20000).unref();
 
 function cosineSimilarity(a: number[], b: number[]): number {
   let dot = 0, normA = 0, normB = 0;
@@ -6348,7 +6407,13 @@ Now generate code for this request: "${message}"`;
             console.log(`[recall] search-word check failed (${err.message}) — using "${topic}"`);
           }
         }
-        if (!topic) {
+        let meant: Awaited<ReturnType<typeof recallByMeaning>> = { subject: "", found: [] };
+        try {
+          meant = await recallByMeaning(topicSource, recallChannel);
+        } catch (err: any) {
+          console.log(`[recall] search by meaning failed (${err.message}) — going by words`);
+        }
+        if (!topic && meant.found.length === 0) {
           // No particular subject ("what did we talk about on Telegram?") —
           // the most recent archived conversations.
           const recent = listArchiveFiles()
@@ -6365,16 +6430,23 @@ Now generate code for this request: "${message}"`;
             : `--- NOTE: There are no archived conversations${channelLabel}. Answer from the current conversation above, or say you have no record. ---\n\n`;
         } else {
           // Newest 30 — a single word like a name can match a lot.
+          const shown = new Set(meant.found.flatMap(x => x.lines));
           const hits = (topic.length >= 3 ? searchArchivesByKeyword(topic) : [])
             .filter(h => !STALE_NO_MEMORY_REPLY_PATTERN.test(h.line))
             .filter(h => !recallChannel || h.line.includes("(Telegram)"))
+            .filter(h => !shown.has(h.line))
             .sort((a, b) => a.date.localeCompare(b.date))
             .slice(-30);
-          recallContext = hits.length > 0
-            ? `--- ARCHIVED MENTIONS OF "${topic}"${channelLabel} ---\n` +
-              hits.map(h => `[${new Date(h.date).toDateString()}] ${h.line}`).join("\n") +
-              `\n--- END ARCHIVED MENTIONS ---\nAnswer the user's question using the archived mentions above.\n\n`
-            : `--- NOTE: No archived mentions of "${topic}"${channelLabel} were found. If the current conversation above doesn't cover it either, tell the user you have no record of discussing that${channelLabel}. ---\n\n`;
+          const about = topic || meant.subject;
+          const passages = [
+            ...meant.found.map(x => `[${new Date(x.date).toDateString()}]\n${clipForRecall(x.lines, 800).join("\n")}`),
+            ...hits.map(h => `[${new Date(h.date).toDateString()}] ${h.line}`),
+          ];
+          recallContext = passages.length > 0
+            ? `--- ARCHIVED MENTIONS OF "${about}"${channelLabel} ---\n` +
+              passages.join("\n") +
+              `\n--- END ARCHIVED MENTIONS ---\nThese are what was actually said, so say what they show first, then add anything else you know about the user on the same subject. Invent nothing.\nAnswer the user's question using the archived mentions above.\n\n`
+            : `--- NOTE: No archived mentions of "${about}"${channelLabel} were found. If the current conversation above doesn't cover it either, tell the user you have no record of discussing that${channelLabel}. ---\n\n`;
         }
       }
 
@@ -6589,11 +6661,17 @@ Now generate code for this request: "${message}"`;
     // these two intents specifically, omit history so the fresh fact is the
     // only thing in the room.
     const isFreshLiveStatusQuery = looksLikeStatusQuery || looksLikeVisionStatusQuery || looksLikeHardwareQuery || looksLikeModelRecommendQuery;
+    // After the question, where a small model heeds it: the permanent facts sit
+    // higher up and would otherwise answer "what did I tell you about my job?"
+    // without a word about the conversation that was found.
+    const recallReminder = recallContext.startsWith("--- ARCHIVED MENTIONS")
+      ? `\n\n(Old conversations were found above: say what was said in them, not only what you already know.)`
+      : "";
     const fullPrompt = wantsModification
       ? `System Instruction:\n${metaSystemInstruction}\n\n` + `User Request:\n${message}`
       : isFreshLiveStatusQuery
         ? `System Instruction:\n${metaSystemInstruction}\n\n` + recallContext + `User Request:\n${message}`
-        : `System Instruction:\n${metaSystemInstruction}\n\n` + recallContext + `Conversation History:\n${recentHistory}\n\n` + `User Request:\n${message}`;
+        : `System Instruction:\n${metaSystemInstruction}\n\n` + recallContext + `Conversation History:\n${recentHistory}\n\n` + `User Request:\n${message}` + recallReminder;
     
     console.log("WANTS MODIFICATION:", wantsModification);
     console.log("PROMPT SENT TO MODEL:");

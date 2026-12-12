@@ -22,6 +22,7 @@ speech/voiceprints.json
 admin.json
 lessons.json
 memories/backups/
+memories/recall-index.json
 *.broken-*
 *.tmp
 fusion-bridge/NoahFusionBridge/__pycache__/
