@@ -2662,7 +2662,15 @@
           }
         });
         discardBtn.addEventListener('click', async () => {
-          await fetch(`/api/images/${image.id}`, { method: 'DELETE' });
+          // Only take the picture out of the chat once it's really deleted.
+          try {
+            const res = await fetch(`/api/images/${image.id}`, { method: 'DELETE' });
+            // 404: already gone, which is what was wanted
+            if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+          } catch (err) {
+            appendMessage('system', `DISCARD FAILED: the picture is still saved on disk (${escapeHtml(err.message)}). Try again.`);
+            return;
+          }
           div.querySelector('img')?.remove();
           saveBtn.disabled = true;
           discardBtn.disabled = true;
