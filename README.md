@@ -204,19 +204,22 @@ first) instead.
 
 ## Security assumption
 
-Noah's server has **no authentication** — `app.listen(PORT)` accepts any
-request that reaches it. That's a deliberate trade-off for a single-user
-localhost tool, not an oversight, but it means several endpoints are more
-privileged than they might look at a glance: the Fusion 360 bridge executes
-generated code directly inside Fusion, and the self-modification
-approve/reject endpoints perform real git operations (branch, commit,
-merge) with no check on who's asking.
+Noah has **no authentication**, so he only listens on this PC: the server,
+speech and camera services, and a newly created SearXNG container, accept
+connections from the machine they run on and nothing else. Anyone who can reach
+him can use all of him. Some endpoints are more privileged than they might look
+at a glance: the Fusion 360 bridge executes generated code directly inside
+Fusion, and the self-modification approve/reject endpoints perform real git
+operations (branch, commit, merge) with no check on who's asking.
 
-**Noah is designed to run on `localhost`, trusted by exactly one person —
-you.** Don't expose port 3000 (or the Fusion bridge's port 9000) to your
-LAN or the internet without adding real authentication first; nothing here
-currently stops another device on your network from using either endpoint
-as if it were you.
+**Noah is designed to be trusted by exactly one person — you.** Don't open
+port 3000 (or the Fusion bridge's port 9000) to your network or the internet,
+whether by changing the listening address, forwarding a port or putting a
+public tunnel in front of it, without adding real authentication first.
+
+To use him from your own phone or another computer, use the
+[Telegram bridge](TELEGRAM_SETUP.md), or
+[Tailscale](GETTING_STARTED.md#using-noah-from-another-device).
 
 ## Hardware notes
 
