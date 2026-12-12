@@ -29,8 +29,11 @@ app.use(express.json({ limit: "40mb" }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://localhost:11434/api/generate";
-const SPEECH_SERVICE_URL = process.env.SPEECH_SERVICE_URL ?? "http://localhost:5001";
-const VISION_SERVICE_URL = process.env.VISION_SERVICE_URL ?? "http://localhost:5002";
+// Speech, camera and search listen on 127.0.0.1 only. An .env that says
+// "localhost" would try ::1 first and waste time on every call.
+const ipv4 = (url: string) => url.replace("//localhost", "//127.0.0.1");
+const SPEECH_SERVICE_URL = ipv4(process.env.SPEECH_SERVICE_URL ?? "http://localhost:5001");
+const VISION_SERVICE_URL = ipv4(process.env.VISION_SERVICE_URL ?? "http://localhost:5002");
 
 // noah:4b is qwen3.5:4b fine-tuned on Noah's background jobs (memory,
 // settings, search follow-up/query, compare extraction — see distill/), which
@@ -56,7 +59,7 @@ setResidentModels([CHAT_MODEL, CODE_MODEL]);
 const EMBEDDING_MODEL = process.env.OLLAMA_EMBEDDING_MODEL ?? "nomic-embed-text";
 const EMBEDDINGS_URL = OLLAMA_URL.replace(/\/api\/generate$/, "/api/embeddings");
 
-const SEARXNG_URL = process.env.SEARXNG_URL ?? "http://localhost:8888";
+const SEARXNG_URL = ipv4(process.env.SEARXNG_URL ?? "http://localhost:8888");
 const FUSION_BRIDGE_URL = process.env.FUSION_BRIDGE_URL ?? "http://localhost:9000";
 
 // Bambu Studio CLI (slicing) — see PRINTER_SETUP.md. Profile paths are left
@@ -966,7 +969,7 @@ async function startSpeechService(): Promise<void> {
   // whole `tsx watch server.ts` process right after this log line.
   speechServiceProcess = spawn(
     pythonPath,
-    ["-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", SPEECH_SERVICE_PORT],
+    ["-m", "uvicorn", "server:app", "--host", "127.0.0.1", "--port", SPEECH_SERVICE_PORT],
     { cwd: SPEECH_SERVICE_DIR, stdio: "inherit", detached: true }
   );
 
@@ -1093,7 +1096,7 @@ async function startVisionService(): Promise<void> {
   // whole tsx watch process group on Windows (see startSpeechService above).
   visionServiceProcess = spawn(
     pythonPath,
-    ["-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", VISION_SERVICE_PORT],
+    ["-m", "uvicorn", "server:app", "--host", "127.0.0.1", "--port", VISION_SERVICE_PORT],
     {
       cwd: VISION_SERVICE_DIR,
       stdio: "inherit",
@@ -7702,8 +7705,15 @@ app.post('/api/reject', (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`N.O.A.H. server running at http://localhost:${PORT}`);
+// This PC only: Noah has no password, so nothing else on the network may reach
+// it. Both loopback addresses, so "localhost" works whichever is tried first.
+app.listen(PORT, "127.0.0.1", (error?: Error) => {
+  if (error) console.error(`[server] couldn't listen on port ${PORT}: ${error.message}`);
+  else console.log(`N.O.A.H. server running at http://localhost:${PORT}`);
+});
+app.listen(PORT, "::1", (error?: NodeJS.ErrnoException) => {
+  // A PC with IPv6 switched off has no ::1, which is fine.
+  if (error && error.code !== "EADDRNOTAVAIL") console.warn(`[server] couldn't listen on ::1: ${error.message}`);
 });
 
 // Archive whatever's in the active session before the process actually exits,

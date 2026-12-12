@@ -122,6 +122,10 @@ message — if Ollama's up and the models are pulled, that's a fully working
 chat assistant already, independent of whichever optional pieces you did
 or didn't set up.
 
+Noah has no password, so it only answers on the PC it runs on. Other devices
+on your network can't open it; use the Telegram bridge to reach it from
+elsewhere.
+
 `npm run dev` uses `tsx watch` and auto-reloads on file changes, so it's
 what you want for actually working on the project. `npm run build` then
 `npm start` runs the compiled version instead.

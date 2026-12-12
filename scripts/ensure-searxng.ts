@@ -97,7 +97,7 @@ async function main() {
     "--name", CONTAINER_NAME,
     // Host port 8888, not 8080: 8080 is a very common host port (e.g. qBittorrent's web UI)
     // and a clash leaves the container "Up" with no working port mapping.
-    "-p", "8888:8080",
+    "-p", "127.0.0.1:8888:8080",   // this PC only, not the rest of the network
     "-v", `${CONFIG_DIR}:/etc/searxng`,
     "searxng/searxng:latest"
   ]);
