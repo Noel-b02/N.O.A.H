@@ -135,15 +135,12 @@ Reply with exactly one word: YES or NO.`;
 // something (FACES/VOICES actions, IMAGE, 3D) still need their keywords too — this only
 // confirms them. SETTINGS/MEMORY have their own checks; they're here so
 // those messages aren't forced into another label.
-export const INTENT_LABELS = ["CAMERA", "FACES", "VOICES", "WEATHER", "NEWS", "SEARCH", "RECALL", "STATUS", "HARDWARE", "MODELS", "IMAGE", "3D", "SETTINGS", "MEMORY", "BIG", "CHAT"] as const;
+export const INTENT_LABELS = ["CAMERA", "FACES", "VOICES", "WEATHER", "NEWS", "SEARCH", "RECALL", "STATUS", "HARDWARE", "MODELS", "IMAGE", "3D", "SETTINGS", "MEMORY", "CORRECTION", "BIG", "CHAT"] as const;
 export type Intent = typeof INTENT_LABELS[number];
 
-export function intentPrompt(opts: { message: string; tools: string; previousReply?: string; hasImage?: boolean }): string {
-  const { message, tools, previousReply, hasImage } = opts;
-  return `You sort messages for Noah, a voice assistant running on the user's PC. Noah has a camera with face recognition, a weather forecast, web search, a log of past conversations, image generation, 3D modelling in Fusion 360, and the tools listed below.
-
-Pick the ONE label that fits the message best:
-CAMERA - who or what Noah's camera sees right now, or whether it recognises them ("who do you see?", "can you see me?", "is anyone there?", "do you recognise who's here?"). Taking a picture with it is CAMERA too ("take a picture", "what am I holding?")
+// What each label means, shared by the labelling prompt and the one that works
+// out the right label after a correction.
+const INTENT_LABEL_HELP = `CAMERA - who or what Noah's camera sees right now, or whether it recognises them ("who do you see?", "can you see me?", "is anyone there?", "do you recognise who's here?"). Taking a picture with it is CAMERA too ("take a picture", "what am I holding?")
 FACES - Noah's list of known faces: who it knows, learning, remembering or scanning a person's face for recognition ("scan my face", "remember Sarah's face"), naming a person who just appeared, forgetting a face. Only requests and questions: talking ABOUT face recognition (praising it, explaining it, "that's why you asked me to scan my face") is CHAT
 VOICES - Noah recognising people by their voice: learning or forgetting someone's voice ("learn my voice", "forget Sam's voice"), whose voices it knows, or who is speaking ("do you recognise my voice?", "who's talking?"). Only requests and questions: talking ABOUT voice recognition (praising it, explaining it, arguing that Noah has it, "that's why you asked me to talk so you could learn my voice") is CHAT
 WEATHER - weather, temperature or forecast, anywhere
@@ -157,14 +154,55 @@ IMAGE - create, draw or edit a picture (not a photo from Noah's camera)
 3D - 3D models, Fusion 360, meshes, changing a 3D model, 3D printing, 3D scanning
 SETTINGS - change Noah's own settings: voice, speaking speed, microphone, speaker, camera on or off
 MEMORY - asks Noah to remember a fact about the user, or to change his name, personality or instructions (not faces)
+CORRECTION - the user says outright that Noah misunderstood them or did something they didn't ask for ("that's not what I meant", "I wasn't asking you to learn my voice, I was just explaining", "you misunderstood me", "that's not what I asked for"). It is a complaint about what Noah just did. These are NOT corrections: changing or adding to a request ("no, I meant Belfast", "make it twice as big", "no, make it blue"), a plain "no" or "no thanks" to an offer or a question, and telling Noah a fact he got wrong
 BIG - anything else that needs one of Noah's tools (listed below), files, code, debugging, maths or sums, planning, or a long careful answer (including agreeing to an offer to do one of those)
-CHAT - anything else: greetings, small talk, feelings, opinions, jokes, simple questions, and facts that never change (capital cities, definitions)
+CHAT - anything else: greetings, small talk, feelings, opinions, jokes, simple questions, and facts that never change (capital cities, definitions)`;
+const CORRECTION_LINE = INTENT_LABEL_HELP.split("\n").find(l => l.startsWith("CORRECTION - ")) + "\n";
+
+// lessons: past corrections most like this message, as lessonLine() text.
+// noCorrection: leave CORRECTION out, to sort a message again after deciding it isn't one.
+export function intentPrompt(opts: { message: string; tools: string; previousReply?: string; hasImage?: boolean; lessons?: string[]; noCorrection?: boolean }): string {
+  const { message, tools, previousReply, hasImage, lessons, noCorrection } = opts;
+  return `You sort messages for Noah, a voice assistant running on the user's PC. Noah has a camera with face recognition, a weather forecast, web search, a log of past conversations, image generation, 3D modelling in Fusion 360, and the tools listed below.
+
+Pick the ONE label that fits the message best:
+${noCorrection ? INTENT_LABEL_HELP.replace(CORRECTION_LINE, "") : INTENT_LABEL_HELP}
 
 Talking about a topic is not asking for it: "the camera on my phone broke", "I'll check the weather later" and "you've changed a lot" are CHAT.
-${tools ? `Noah's tools (using one = BIG): ${tools}` : "No extra tools are connected."}
+${lessons?.length ? `The user has corrected Noah on messages like these before. If the new message says the same kind of thing, label it the same way; if it is a different kind of message, ignore them:\n${lessons.join("\n")}\n` : ""}${tools ? `Noah's tools (using one = BIG): ${tools}` : "No extra tools are connected."}
 ${previousReply ? `Noah's last reply: ${JSON.stringify(previousReply)}\n` : ""}${hasImage ? "The user attached a photo.\n" : ""}User message: ${JSON.stringify(message)}
 
 Reply with exactly one label from the list above.`;
+}
+
+// A second look at a message the labeller called CORRECTION, since a 4B
+// over-calls it on any follow-up that starts with "no". YES or NO.
+export function correctionCheckPrompt(opts: { earlier: string; reply?: string; message: string }): string {
+  const { earlier, reply, message } = opts;
+  return `Noah is a voice assistant. The user sent a message, Noah replied, and the user then sent a new message.
+
+The user's earlier message: ${JSON.stringify(earlier)}
+${reply ? `Noah's reply: ${JSON.stringify(reply)}\n` : ""}The user's new message: ${JSON.stringify(message)}
+
+Is the new message a complaint that Noah misunderstood the earlier message, or did something the user didn't ask for? Answer NO if it only changes or adds to the request ("no, I meant Belfast", "make it bigger", "no, make it blue"), if it is a plain "no" or "no thanks" to an offer or a question, or if it points out a wrong fact.
+
+Reply with exactly one word: YES or NO.`;
+}
+
+// The user has just corrected Noah ("that's not what I meant"): which label
+// should the EARLIER message have had? One label back (never CORRECTION).
+export function lessonPrompt(opts: { earlier: string; label: string; reply?: string; correction: string }): string {
+  const { earlier, label, reply, correction } = opts;
+  return `Noah is a voice assistant on the user's PC. He sorts every message the user sends into one label. He sorted an earlier message wrongly and the user has just told him so. Work out which label the EARLIER message should have had.
+
+Labels:
+${INTENT_LABEL_HELP.replace(CORRECTION_LINE, "")}
+
+Earlier message: ${JSON.stringify(earlier)}
+Noah labelled it: ${label}
+${reply ? `Noah's reply to it: ${JSON.stringify(reply)}\n` : ""}The user's correction: ${JSON.stringify(correction)}
+
+Reply with exactly one label from the list above: the one the earlier message should have had.`;
 }
 
 // Noah offered (or claimed) to make a picture or 3D model in a chat reply;

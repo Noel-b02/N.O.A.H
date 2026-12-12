@@ -11,8 +11,9 @@ import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSumm
 import { webSearch, WebSearchResult } from './search';
 import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
-import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, Intent } from "./backgroundPrompts";
+import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
+import { lessonStore, lessonLine } from './lessons';
 
 dotenv.config();
 
@@ -2450,6 +2451,36 @@ function voiceToForget(message: string): string | null {
 // "whose voices do you know?" / "do you recognise my voice?" / "who's speaking?"
 const VOICE_QUESTION_PATTERN = /\b(?:whose|which|what) voices\b|\bvoices (?:do |have )?you (?:know|recogni[sz]e|got|saved|learned)\b|\b(?:do|can) you (?:recogni[sz]e|know|tell)\b[^.?!]{0,25}\bvoice\b|\bwho(?:'s| is) (?:speaking|talking)\b|\bwhose voice\b|\brecogni[sz]e (?:me )?(?:by|from) (?:my )?voice\b/i;
 
+// --- Lessons: what Noah has been taught by being corrected ---
+// "No, that's not what I meant" after he sorted a message wrongly. The
+// owner's correction is saved (lessons.json) and the most similar lessons go
+// into the intent labeller's prompt, so it works from the next message on.
+const lessons = lessonStore();
+const LESSON_WINDOW_MS = 20 * 60 * 1000; // a correction has to follow the message it's about fairly closely
+let lastIntentTurn: { message: string; intent: Intent; at: number } | null = null;
+
+const LABEL_PHRASE: Record<string, string> = {
+  CAMERA: "a camera request", FACES: "a face-recognition request", VOICES: "a voice-recognition request", WEATHER: "a weather question",
+  NEWS: "a news question", SEARCH: "a web search", RECALL: "a question about our earlier conversations", STATUS: "a question about my own services",
+  HARDWARE: "a question about your PC hardware", MODELS: "a question about AI models", IMAGE: "a picture request", "3D": "a 3D request",
+  SETTINGS: "a settings change", MEMORY: "something to remember", BIG: "a bigger job", CHAT: "just chat",
+};
+const phraseFor = (label: string) => LABEL_PHRASE[label] ?? label.toLowerCase();
+const shortened = (text: string, max = 80) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+// "what have you learned from my corrections?" / "forget that lesson". Kept
+// narrow: "what lessons can we learn from history?" and "remove the last
+// correction in my essay" are about something else.
+const LESSON_LIST_PATTERN = /\bfrom (?:my |the )?corrections\b|\b(?:show|list|tell|what are)\b[^.?!]{0,30}\bmy corrections\b|\bcorrections (?:have )?you(?:'ve)? (?:learn(?:ed|t)|saved|got)\b|\blessons (?:have )?i(?:'ve)? (?:taught|given) you\b|\b(?:have i|did i|i(?:'ve| have)) (?:taught|corrected) you\b/i;
+const LESSON_FORGET_PATTERN = /\b(?:forget|delete|remove|undo|clear|drop)\s+(?:(?:that|this|the last|last)\s+(?:lesson|correction)|(?:lesson|correction)\s*(?:number\s*|#\s*)?\d{1,3}|all\s+(?:of\s+)?(?:my\s+|the\s+|your\s+)?(?:lessons|corrections)|(?:everything|what) you(?:'ve)? learn(?:ed|t) from (?:my )?corrections|my corrections|your lessons)\b(?!\s+(?:in|on|to|for|of)\b)/i;
+function lessonToForget(message: string): "last" | "all" | number | null {
+  const m = message.match(LESSON_FORGET_PATTERN);
+  if (!m) return null;
+  const n = m[0].match(/\d{1,3}/);
+  if (n) return Number(n[0]);
+  return /\b(?:that|this|last)\s+(?:lesson|correction)\b/i.test(m[0]) ? "last" : "all";
+}
+
 // Who "my face" / "me" means: whoever is talking, not always the owner —
 // a name they give, else whoever the camera recognises right now, else the
 // owner if the camera sees nobody. "?" when it's someone the camera
@@ -4567,7 +4598,8 @@ app.post('/api/chat', async (req, res) => {
     const enrol = pendingVoiceEnrollment;
     const fresh = Date.now() - enrol.createdAt <= VOICE_ENROLL_EXPIRY_MS;
     const stop = /^\s*(cancel|stop|never ?mind|forget it|skip|that'?s (enough|all))\b/i.test(message);
-    if (!fresh || !voiceClip || stop) {
+    const disputed = /\bi (?:wasn'?t|was not|didn'?t|did not) (?:ask|asking)\b|\bthat'?s not what i (?:meant|said|asked)\b/i.test(message);
+    if (!fresh || !voiceClip || stop || disputed) {
       pendingVoiceEnrollment = null;
       if (fresh && stop) {
         return voiceStep(enrol.samples > 0
@@ -4678,7 +4710,7 @@ app.post('/api/chat', async (req, res) => {
   try {
     // 30s: pays the chat model's reload if it was unloaded after idling,
     // which the reply would need anyway.
-    const raw = await callOllamaModel(intentPrompt({ message, tools: getMcpToolSummary(), previousReply: previousReplyTail, hasImage: hasAttachedImage }), 5, CHAT_MODEL, 30000, 0);
+    const raw = await callOllamaModel(intentPrompt({ message, tools: getMcpToolSummary(), previousReply: previousReplyTail, hasImage: hasAttachedImage, lessons: lessons.relevant(message).map(lessonLine) }), 5, CHAT_MODEL, 30000, 0);
     intent = parseIntent(raw);
     console.log(`[intent] ${intent ?? `unclear ("${raw.trim()}") — using keywords`}`);
   } catch (err: any) {
@@ -4687,6 +4719,86 @@ app.post('/api/chat', async (req, res) => {
   const intentSays = (label: Intent, keywordsSay: boolean) => intent ? intent === label : keywordsSay;
   // BIG is "needs care/tools", not a different subject, so it doesn't veto.
   const intentAllows = (labels: Intent[], keywordsSay: boolean) => keywordsSay && (!intent || intent === "BIG" || labels.includes(intent));
+
+  // --- Corrections: "no, that's not what I meant" teaches the labeller ---
+  const lessonReply = (reply: string) => {
+    conversationHistory.push(`User${channelTag}: ${message}`);
+    conversationHistory.push(`Assistant${channelTag}: ${reply}`);
+    saveHistory();
+    requestInFlight = false;
+    return res.json({ response: reply, hasProposedChanges: false });
+  };
+  const earlierTurn = lastIntentTurn;
+  if (intent && intent !== "CORRECTION") lastIntentTurn = { message, intent, at: Date.now() };
+  if (intent === "CORRECTION") {
+    // Only the owner can teach him, and only about the message just before.
+    // Anyone else is told it wasn't saved: left to the chat model, it copied
+    // the owner's "got it" reply from earlier and claimed to have learned.
+    let taught: string | null = null;
+    if (earlierTurn && Date.now() - earlierTurn.at <= LESSON_WINDOW_MS && !hasAttachedImage) {
+      try {
+        // The label over-calls this, so ask once more, plainly, before saving anything.
+        const verdict = await callOllamaModel(correctionCheckPrompt({ earlier: earlierTurn.message, reply: previousReplyTail, message }), 3, CHAT_MODEL, 30000, 0);
+        if (!/^\W*yes\b/i.test(verdict)) throw new Error("not a complaint: " + verdict.trim());
+        if (!(await getAdmin()).admin) {
+          console.log("[lessons] not saved: the correction didn't come from the owner");
+          return lessonReply("Sorry about that. I only learn from the owner's corrections, so I haven't saved this one. Tell me what you meant and I'll do that now.");
+        }
+        const raw = await callOllamaModel(lessonPrompt({ earlier: earlierTurn.message, label: earlierTurn.intent, reply: previousReplyTail, correction: message }), 5, CHAT_MODEL, 30000, 0);
+        const right = parseIntent(raw);
+        if (right && right !== "CORRECTION" && right !== earlierTurn.intent) {
+          const how = lessons.add({ message: earlierTurn.message, wrong: earlierTurn.intent, right });
+          console.log(`[lessons] ${how}: ${JSON.stringify(shortened(earlierTurn.message, 100))} ${earlierTurn.intent} -> ${right}`);
+          // Whatever the wrong guess started, stop it.
+          const stopped: string[] = [];
+          if (earlierTurn.intent === "VOICES" || earlierTurn.intent === "FACES") {
+            if (pendingVoiceEnrollment) { pendingVoiceEnrollment = null; stopped.push("the voice lesson"); }
+            if (pendingVoiceForget) { pendingVoiceForget = null; stopped.push("the voice forget question"); }
+            if (pendingFaceConfirm) { pendingFaceConfirm = null; stopped.push("the face question"); }
+          }
+          taught = `Got it, sorry. When you say something like ${JSON.stringify(shortened(earlierTurn.message))}, I'll treat it as ${phraseFor(right)}, not ${phraseFor(earlierTurn.intent)}.` +
+            (stopped.length ? ` I've also dropped ${stopped.join(" and ")}.` : "") + ` (Say "forget that lesson" if I've got it wrong.)`;
+        } else {
+          console.log(`[lessons] no lesson from that: the model said ${right ?? `?${raw.trim()}`} (it had been ${earlierTurn.intent})`);
+        }
+      } catch (err: any) {
+        console.log(`[lessons] no lesson (${err.message})`);
+      }
+    }
+    if (taught) return lessonReply(taught);
+    // Nothing to learn from it ("no, I meant Belfast" is a detail of the same
+    // request): sort it again without that label, so a follow-up still works.
+    try {
+      const raw = await callOllamaModel(intentPrompt({ message, tools: getMcpToolSummary(), previousReply: previousReplyTail, hasImage: hasAttachedImage, lessons: lessons.relevant(message).map(lessonLine), noCorrection: true }), 5, CHAT_MODEL, 30000, 0);
+      intent = parseIntent(raw) ?? "CHAT";
+    } catch {
+      intent = "CHAT";
+    }
+    console.log(`[intent] ${intent} (not taken as a correction)`);
+  }
+
+  // "What have you learned from my corrections?" / "forget that lesson"
+  const lessonForget = lessonToForget(message);
+  const LESSON_LABELS: Intent[] = ["MEMORY", "RECALL", "SETTINGS", "CHAT"];
+  if (intentAllows(LESSON_LABELS, lessonForget !== null || LESSON_LIST_PATTERN.test(message)) && !hasAttachedImage) {
+    if (!(await getAdmin()).admin) return lessonReply(adminDeniedReply("What I've learned from corrections"));
+    const all = lessons.all();
+    if (lessonForget !== null) {
+      if (lessonForget === "all") {
+        const n = lessons.forgetAll();
+        return lessonReply(n > 0 ? `Done, I've forgotten all ${n} correction${n === 1 ? "" : "s"}.` : "I haven't learned anything from corrections yet.");
+      }
+      const gone = lessonForget === "last" ? lessons.forgetLast() : lessons.forgetNumber(lessonForget);
+      return lessonReply(gone
+        ? `Okay, I've forgotten that one (${JSON.stringify(shortened(gone.message, 60))} as ${phraseFor(gone.right)}).`
+        : all.length === 0 ? "I haven't learned anything from corrections yet." : `I don't have a correction number ${lessonForget}; I have ${all.length}.`);
+    }
+    return lessonReply(all.length === 0
+      ? "I haven't learned anything from corrections yet. If I read a message wrong, tell me (\"that's not what I meant\") and I'll remember."
+      : `I've learned ${all.length} correction${all.length === 1 ? "" : "s"}:\n` +
+        all.slice(-10).map((l, i) => `${all.length - Math.min(10, all.length) + i + 1}. ${JSON.stringify(shortened(l.message, 70))} is ${phraseFor(l.right)}, not ${phraseFor(l.wrong)}`).join("\n") +
+        `\nSay "forget that lesson" (the last one), "forget lesson 2" or "forget all my corrections" to undo.`);
+  }
 
   // --- Voices: teach, forget, list, "who's speaking?" ---
   // Like faces: keywords find a request that changes something and the 4B
@@ -5568,6 +5680,7 @@ app.post('/api/chat', async (req, res) => {
     // like a settings request the parser couldn't make sense of — given on
     // every turn, the 4B applied it to plain remarks too, even with "only if
     // they're asking" spelled out.
+    `You save a correction only through a separate step that replies by itself, and it did not for this message. So never say you have noted or learned something from a correction, or that you will read such messages differently from now on; just apologise if you got it wrong and help.\n\n` +
     `Never say you have changed a setting (your voice, speaking speed, camera, microphone, speaker, spoken replies).` +
     (SETTINGS_TOPIC_PATTERN.test(message) && SETTINGS_REQUEST_PATTERN.test(message)
       ? ` If the user is asking you to change one of these, say you didn't catch which setting to change and suggest phrasing it like "turn the camera off" or "talk faster", or using the SETTINGS panel.`
