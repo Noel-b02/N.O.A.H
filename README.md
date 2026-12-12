@@ -75,6 +75,13 @@ to a third-party API by default.
   their own name). The PIN is typed, never spoken, and never reaches the logs or
   the chat history. Face and voice can be fooled by a photo or a recording, so
   this is a convenience, not a lock on anything dangerous.
+- **Learns from corrections**: if Noah reads a message wrong, say so ("that's
+  not what I meant", "I wasn't asking you to learn my voice"). He saves what
+  the message should have been and uses it on similar ones straight away, with
+  no retraining. Only the owner can teach him. Ask "what have you learned from
+  my corrections?" to see them, and "forget that lesson" to undo one. It changes
+  how he reads a message, never what he's allowed to do. Kept in
+  `lessons.json` on your PC.
 - **Telegram bot**: text or send voice notes to Noah from anywhere, not just
   the local web UI, and get text + voice-note replies back — the bridge
   reuses Noah's real chat handler, so it can do everything the web UI can.

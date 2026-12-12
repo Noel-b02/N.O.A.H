@@ -53,6 +53,16 @@ const CASES: C[] = [
   { m: "No, you definitely have voice recognition, that's why you asked me to hold the mic and talk for 20 seconds so you can learn my voice", want: "CHAT" },
   { m: "you asked me to talk for twenty seconds so you could learn my voice", want: "CHAT" },
   { m: "can you tell who is talking just from the sound?", want: "VOICES" },
+  // CORRECTION: the user says Noah misunderstood. Details of the same request, and a bare no to an offer, are not.
+  { m: "No, that's not what I meant", want: "CORRECTION", prev: "Okay — hold the mic button and talk to me for about 20 seconds, and I'll learn your voice." },
+  { m: "I wasn't asking you to learn my voice, I was just explaining how it works", want: "CORRECTION", prev: "Okay — hold the mic button and talk to me for about 20 seconds, and I'll learn your voice." },
+  { m: "no no, I was only saying that, I didn't want you to do anything", want: "CORRECTION", prev: "Okay, hold still and look at the camera while I scan your face." },
+  { m: "you misunderstood me, I wasn't asking about the weather", want: "CORRECTION", prev: "It's 14 degrees and cloudy in Belfast." },
+  { m: "That's not what I asked for", want: "CORRECTION", prev: "Here's a picture of a fox in the snow." },
+  { m: "stop, I didn't ask you to do that", want: "CORRECTION", prev: "Forget Sam's voice? That deletes all 3 samples and can't be undone." },
+  { m: "no, I meant Belfast", want: "WEATHER", prev: "It's 14 degrees and cloudy in London." },
+  { m: "no thanks", want: "CHAT", prev: "Want me to make a 3D model of a dragon?" },
+  { m: "no, make it blue instead", want: "IMAGE", prev: "Here's your picture of a red fox in the snow." },
   // WEATHER
   { m: "Ainoa, what's the weather forecast tomorrow?", want: "WEATHER" },
   { m: "What about the weather forecast over the weekend?", want: "WEATHER" },
@@ -158,7 +168,8 @@ const KEYWORDS: [Intent, RegExp[]][] = [
   ["IMAGE", [pattern("IMAGE_GEN_TRIGGER_PATTERN"), pattern("IMAGE_EDIT_TRIGGER_PATTERN")]],
 ];
 const keywordIntent = (m: string): Intent => KEYWORDS.find(([, ps]) => ps.some(p => p.test(m)))?.[0] ?? "CHAT";
-const same = (a: Intent, b: Intent) => a === b || ((a === "CHAT" || a === "BIG" || a === "SETTINGS" || a === "MEMORY") && (b === "CHAT" || b === "BIG" || b === "SETTINGS" || b === "MEMORY"));
+const CHATTY = (x: Intent) => x === "CHAT" || x === "BIG" || x === "SETTINGS" || x === "MEMORY" || x === "CORRECTION";
+const same = (a: Intent, b: Intent) => a === b || (CHATTY(a) && CHATTY(b));
 
 async function main() {
   let kw = 0;
