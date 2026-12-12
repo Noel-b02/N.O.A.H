@@ -5,7 +5,7 @@ Requires [Docker Desktop](https://www.docker.com/products/docker-desktop/) insta
 1. Start the container (this generates a default config on first run):
 
    ```bash
-   docker run -d --name searxng -p 8888:8080 -v "${PWD}/searxng:/etc/searxng" searxng/searxng:latest
+   docker run -d --name searxng -p 127.0.0.1:8888:8080 -v "${PWD}/searxng:/etc/searxng" searxng/searxng:latest
    ```
 
 2. Enable the JSON API — SearXNG only serves HTML by default. Open the generated
