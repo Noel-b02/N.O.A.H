@@ -1,0 +1,20 @@
+# Image generation, photo restyling, pose handling and the mesh tools.
+# Install torch and torchvision FIRST, with the CUDA --index-url (the plain
+# PyPI wheels are CPU-only) — see IMAGE_SETUP.md.
+diffusers
+transformers
+accelerate
+safetensors
+huggingface-hub
+Pillow
+numpy
+opencv-python
+onnxruntime
+rtmlib
+
+# Scaling, editing and repairing models before slicing
+trimesh
+scipy
+networkx
+scikit-image
+fast-simplification

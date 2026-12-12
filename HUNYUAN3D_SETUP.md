@@ -1,52 +1,38 @@
-# Hunyuan3D-2 setup (one-time)
+# 3D model generation (optional, not included)
 
-Lets Noah turn a described real-world subject (e.g. "a model of a fox") into
-an actual mesh by finding a reference image and running it through
-[Hunyuan3D-2](https://github.com/Tencent/Hunyuan3D-2) (Tencent, real
-generative model with texture-capable output). This is separate from the
-parametric Fusion 360 code-generation pipeline (`FUSION_SETUP.md`) — that
-one is for simple shapes described in words (boxes, cylinders); this one is
-for recognizable objects/characters found via a reference photo.
+**Noah doesn't come with 3D model generation.** It uses Tencent's
+[Hunyuan3D 2.0](https://github.com/Tencent/Hunyuan3D-2), whose licence says it
+**does not apply in the European Union, the United Kingdom or South Korea**,
+so we don't distribute it.
 
-The repo is already vendored at `image23d/Hunyuan3D-2/`. It needs its own
-venv, kept separate from the speech service's — the two pull in different,
-sometimes conflicting native-dependency versions of `torch`.
+- If you're in one of those places, you aren't licensed to use it. Skip this
+  guide.
+- If you're elsewhere, read [Tencent's licence](https://github.com/Tencent/Hunyuan3D-2/blob/main/LICENSE)
+  yourself first. It has conditions beyond where you are, and it covers what
+  you make with the model too.
 
-Covers both the **shape-only** path (`run_shape_only.py`/`run_multiview.py`)
-and the **texture+paint** path (`run_texture_paint.py`, section 6 below) —
-the latter needs two one-time-compiled native extensions, confirmed live at
-~7.2GB peak VRAM (not the ~16GB originally estimated before this was built
-and measured). `IMAGE_GEN_ROADMAP.md` covers the full pipeline design and
-the other 16GB-unlocked features (novel-view synthesis, pose-guided
-generation).
+Everything else in Noah works without it: chat, voice, pictures and simple
+shapes in Fusion 360. Asked for a model of a real subject, Noah says this
+part isn't installed.
 
-## 1. Create the venv and install dependencies
+With it, "a model of a fox" finds a reference photo and turns it into a mesh
+(and, with section 6, colours it). Shape generation peaks at about 6GB of
+graphics memory; colouring at about 7.2GB.
 
-```bash
-cd image23d/Hunyuan3D-2
-python -m venv venv
-venv\Scripts\activate
-pip install --upgrade pip setuptools
-```
+## 1. Get the code
 
-Install PyTorch with CUDA support first (same reasoning as `SPEECH_SETUP.md`
-— the plain `torch` PyPI wheel is CPU-only). Match this to your driver's
-CUDA support:
+First do `IMAGE_SETUP.md`. Then, from the repo root:
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cu130
+git clone https://github.com/Tencent/Hunyuan3D-2.git image23d/Hunyuan3D-2
+image23d\venv\Scripts\activate
+pip install -r image23d\Hunyuan3D-2\requirements.txt
+pip install -e image23d\Hunyuan3D-2
 ```
 
-Then the rest of the dependencies (`requirements.txt` has `torch`/`torchvision`
-commented out on purpose — see the comment there):
-
-```bash
-pip install -r requirements.txt
-pip install -e .
-```
-
-The `pip install -e .` is what makes the `hy3dgen` package importable —
-without it, `run_shape_only.py`/`run_multiview.py` fail on `import hy3dgen`.
+The folder is git-ignored, so it stays yours. Restart Noah afterwards. This
+guide was written against the version of Tencent's code from August 2026; a
+newer one may differ.
 
 ## 2. First run downloads the model weights
 
@@ -65,7 +51,7 @@ outside of Noah, set that env var yourself too.
 ## 3. Verify it works standalone
 
 ```bash
-venv\Scripts\python run_shape_only.py <path-to-an-image.jpg> output_test.obj
+image23d\venv\Scripts\python image23d\run_shape_only.py <path-to-an-image.jpg> output_test.obj
 ```
 
 Should produce `output_test.obj`. Expect several minutes on the first run
@@ -78,7 +64,7 @@ are cached.
 for the multiview pipeline from one seed photo, via
 [Zero123++ v1.2](https://huggingface.co/sudo-ai/zero123plus-v1.2) — see
 `IMAGE_GEN_ROADMAP.md` for the full design. No separate venv: it reuses
-this one (diffusers/torch already installed).
+the image environment.
 
 First run downloads `sudo-ai/zero123plus-v1.2`'s weights plus the
 `sudo-ai/zero123plus-pipeline` community pipeline code from Hugging Face —
@@ -87,7 +73,7 @@ category as any other model downloaded here, but worth knowing it's not
 just weights. Verify it works standalone the same way as step 3:
 
 ```bash
-venv\Scripts\python ..\generate_novel_views.py <path-to-an-image.jpg> left_test.jpg back_test.jpg
+image23d\venv\Scripts\python image23d\generate_novel_views.py <path-to-an-image.jpg> left_test.jpg back_test.jpg
 ```
 
 Should produce two output images. Inspect them by eye — a correct result
@@ -102,8 +88,7 @@ verification but reliably wrecks the downstream mesh) with a cleanly
 generated neutral-pose image, when the request reads as a dynamic/action
 pose. See `IMAGE_GEN_ROADMAP.md` for the full design and why SDXL +
 ControlNet-openpose was chosen over the originally-planned Z-Image-Turbo.
-No separate venv — reuses this one (diffusers 0.39.0 already installed here
-has everything needed).
+It runs in the image environment too.
 
 First run downloads `stabilityai/stable-diffusion-xl-base-1.0` (~7GB) and
 `thibaud/controlnet-openpose-sdxl-1.0` (~2.4GB, an older `.bin`-format
@@ -112,7 +97,7 @@ warning, no `.safetensors` file exists in that repo). Verify it works
 standalone:
 
 ```bash
-venv\Scripts\python ..\generate_pose_seed.py "spiderman, red and blue spandex suit with black web pattern, standing in a neutral pose, isolated on a plain white background" pose_test.jpg
+image23d\venv\Scripts\python image23d\generate_pose_seed.py "spiderman, red and blue spandex suit with black web pattern, standing in a neutral pose, isolated on a plain white background" pose_test.jpg
 ```
 
 Should produce one output image: a full-body figure in a clean, neutral
@@ -138,18 +123,14 @@ feature exists to remove. It was made once via
    chain — just `numpy`/`opencv`/`onnxruntime`) against that photo and
    renders an OpenPose-style colored skeleton on a blank canvas.
 
-`rtmlib` is **not** a dependency of `generate_pose_seed.py` or any other
-live-runtime script — only needed if the canonical pose ever needs to
-change. If you do need to regenerate it: `pip install rtmlib` into this
-venv (or a disposable one) and run
-`venv\Scripts\python tools\make_canonical_pose_asset.py` from
-`image23d/`.
+To remake it, run `venv\Scripts\python tools\make_canonical_pose_asset.py`
+from `image23d/`.
 
-## 6. Texture+paint pipeline (native extension compilation)
+## 6. Colour: the texture pipeline (native extension compilation)
 
 `image23d/Hunyuan3D-2/hy3dgen/texgen/` ships Tencent's own complete
-`Hunyuan3DPaintPipeline` — unused until now because two native extensions
-need one-time local compilation. Both need a **VS Developer Command
+`Hunyuan3DPaintPipeline` — which needs two native
+extensions compiled once. Both need a **VS Developer Command
 Prompt** (or `vcvarsall.bat x64` sourced first) so `nvcc`/`cl.exe` can find
 each other — confirmed directly, `cl.exe` is not on an ordinary shell's
 PATH by default even with VS Build Tools installed.
@@ -158,8 +139,8 @@ PATH by default even with VS Build Tools installed.
 unconditionally imports it, no fallback):
 
 ```bat
+image23d\venv\Scripts\activate
 cd image23d\Hunyuan3D-2
-venv\Scripts\activate
 set DISTUTILS_USE_SDK=1
 cd hy3dgen\texgen\custom_rasterizer
 python setup.py install
@@ -168,9 +149,13 @@ python setup.py install
 `DISTUTILS_USE_SDK=1` is required — without it, torch's build system
 refuses to proceed when it detects an already-activated VC environment.
 On CUDA 13.x specifically, compilation may also fail with `error C1189:
-MSVC/cl.exe with traditional preprocessor is used` — this project's copy
-of `custom_rasterizer/setup.py` already has the fix (`/Zc:preprocessor`
-added to `extra_compile_args`) baked in, confirmed live.
+MSVC/cl.exe with traditional preprocessor is used` — add this to the `CUDAExtension(...)` call
+in `custom_rasterizer/setup.py` and build again:
+
+```python
+extra_compile_args={'cxx': ['/Zc:preprocessor'],
+                    'nvcc': ['-Xcompiler', '/Zc:preprocessor']}
+```
 
 **`differentiable_renderer`** (plain C++, not a hard blocker — a
 pure-Python/NumPy fallback for the same functions already exists in
@@ -190,15 +175,15 @@ need; this isn't a real problem, just an artifact of testing the import in
 isolation — the real pipeline always imports torch first):
 
 ```bat
-venv\Scripts\python -c "import torch; import custom_rasterizer_kernel; import custom_rasterizer; print('custom_rasterizer OK')"
-venv\Scripts\python -c "import mesh_processor; print('mesh_processor OK')"
+..\venv\Scripts\python -c "import torch; import custom_rasterizer_kernel; import custom_rasterizer; print('custom_rasterizer OK')"
+..\venv\Scripts\python -c "import mesh_processor; print('mesh_processor OK')"
 ```
 
 Also confirmed live: `hy3dgen/texgen/utils/multiview_utils.py`'s internal
 `DiffusionPipeline.from_pretrained(..., custom_pipeline=...)` call needs
 `trust_remote_code=True` on the diffusers version installed here (this
-vendored file predates that requirement) — already patched in this
-project's copy, same trust category as Zero123++'s community pipeline.
+file predates that requirement): add it to that call. It runs code that
+comes with the model, the same as Zero123++'s community pipeline.
 
 First real run downloads `hunyuan3d-paint-v2-0-turbo` and
 `hunyuan3d-delight-v2-0` — confirmed live at ~26 minutes combined on this
@@ -209,7 +194,7 @@ novel views when available, confirmed live as a real texture-quality
 improvement over front-only):
 
 ```bash
-venv\Scripts\python run_texture_paint.py <repaired-mesh.obj> output_test.glb <reference-image.jpg> [left.jpg] [back.jpg]
+image23d\venv\Scripts\python image23d\run_texture_paint.py <repaired-mesh.obj> output_test.glb <reference-image.jpg> [left.jpg] [back.jpg]
 ```
 
 Should produce a textured `output_test.glb` — open it in any glTF viewer

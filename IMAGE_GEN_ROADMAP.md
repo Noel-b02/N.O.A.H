@@ -93,7 +93,7 @@ clean neutral-pose replacement] → generate side/back views (Zero123++)
    top of `generate_novel_views.py` — retune there alone if Hunyuan3D-2mv
    output looks better with 150° instead.
 
-   Reuses the existing `image23d/Hunyuan3D-2/venv/` rather than a separate
+   Reuses the existing `image23d/venv/` rather than a separate
    one (diffusers/torch already installed and compatible). Loading the
    community pipeline executes code from the `sudo-ai/zero123plus-pipeline`
    Hub repo at runtime (`trust_remote_code=True`) — same trust category as
@@ -104,7 +104,7 @@ clean neutral-pose replacement] → generate side/back views (Zero123++)
    in `server.ts` didn't need to change at all.
 6. **Texture+paint** (search-sourced *and* attached/URL images — unlike
    step 3, this isn't limited to search results): after mesh repair and
-   Fusion import, `image23d/Hunyuan3D-2/run_texture_paint.py` runs
+   Fusion import, `image23d/run_texture_paint.py` runs
    Tencent's own `Hunyuan3DPaintPipeline` on the repaired mesh plus
    **every reference image available** — the front seed, and the left/back
    Zero123++ novel views from step 4 when they were generated — producing a
