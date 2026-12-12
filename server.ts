@@ -14,6 +14,7 @@ import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
+import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 
 dotenv.config();
 
@@ -119,6 +120,8 @@ const PERSONALITY_FILE = "personality.txt";
 const MEMORY_FILE = "memories/memory.json";
 const HISTORY_FILE = "memories/history/active.json";
 const ARCHIVE_DIR = "memories/history/archive";
+const MEMORY_BACKUPS = "memories/backups"; // earlier copies of memory.json; git-ignored
+backupJson(MEMORY_FILE, MEMORY_BACKUPS);
 
 const MONTH_NAMES = [
   "january", "february", "march", "april", "may", "june",
@@ -163,7 +166,7 @@ interface CommitInfo {
 
 interface ArchivedSession {
   archivedAt: string; // ISO timestamp of when this session was archived
-  reason: "startup" | "manual";
+  reason: "startup" | "manual" | "new-day";
   messages: string[];
 }
 
@@ -378,10 +381,10 @@ function jobStatusReply(job: RunningJob): string {
 
 function loadHistory(): string[] {
   try {
-    return JSON.parse(
-      fs.readFileSync(HISTORY_FILE, "utf8")
-    );
-  } catch {
+    const { data } = loadJsonSafely(HISTORY_FILE);
+    return Array.isArray(data) ? data : [];
+  } catch (err: any) {
+    console.error("Failed to load the current conversation:", err.message);
     return [];
   }
 }
@@ -390,11 +393,22 @@ function loadHistory(): string[] {
 // nothing under memories/ is tracked in git (it's all personal data) and so
 // the directory itself doesn't exist until something is actually saved.
 function saveHistory(): void {
-  fs.mkdirSync(path.dirname(HISTORY_FILE), { recursive: true });
-  fs.writeFileSync(
-    HISTORY_FILE,
-    JSON.stringify(conversationHistory, null, 2)
-  );
+  writeFileSafely(HISTORY_FILE, JSON.stringify(conversationHistory, null, 2));
+}
+
+// Noah can stay running for days. Recall goes by each session's date, so when
+// the day has changed and nothing was said for a while, the earlier talk is
+// filed under the day it happened and a new session starts (as a restart does).
+function startNewSessionIfNewDay(): void {
+  if (conversationHistory.length === 0) return;
+  let last: Date;
+  try {
+    last = fs.statSync(HISTORY_FILE).mtime;
+  } catch {
+    return;
+  }
+  if (Date.now() - last.getTime() < RESUME_CONVERSATION_WITHIN_MS || last.toDateString() === new Date().toDateString()) return;
+  archiveSession("new-day", last);
 }
 
 // Finds the next available session number for a given YYYY-MM-DD, so multiple
@@ -433,7 +447,7 @@ function toLocalISOString(date: Date): string {
 // file under ARCHIVE_DIR, then clears active.json for a fresh session.
 // `archivedAt` lets the caller attribute the session to when it actually
 // happened (e.g. active.json's last-modified time) rather than "now".
-function archiveSession(reason: "startup" | "manual", archivedAt: Date = new Date()): string | null {
+function archiveSession(reason: "startup" | "manual" | "new-day", archivedAt: Date = new Date()): string | null {
   if (conversationHistory.length === 0) return null;
 
   fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
@@ -448,7 +462,7 @@ function archiveSession(reason: "startup" | "manual", archivedAt: Date = new Dat
     messages: conversationHistory
   };
 
-  fs.writeFileSync(archivePath, JSON.stringify(session, null, 2));
+  writeFileSafely(archivePath, JSON.stringify(session, null, 2));
 
   conversationHistory = [];
   saveHistory();
@@ -724,6 +738,12 @@ function writeFile(filepath: string, content: string): void {
   // Same reasoning as saveHistory() — memories/memory.json's parent
   // directory isn't guaranteed to exist on a fresh clone.
   fs.mkdirSync(path.dirname(filepath), { recursive: true });
+  if (path.resolve(filepath) === path.resolve(MEMORY_FILE)) {
+    // every change to memory.json, including an approved self-edit, keeps the copy before it
+    backupJson(MEMORY_FILE, MEMORY_BACKUPS);
+    writeFileSafely(filepath, content);
+    return;
+  }
   fs.writeFileSync(filepath, content, 'utf8');
 }
 
@@ -746,9 +766,10 @@ function replaceExactText(content: string, match: string, replace: string): stri
 
 function loadMemory(): string {
   try {
-    return fs.readFileSync(MEMORY_FILE, "utf8");
-  } catch (err) {
-    console.error("Failed to load memory:", err);
+    const { data } = loadJsonSafely(MEMORY_FILE, MEMORY_BACKUPS);
+    return data === undefined ? "{}" : JSON.stringify(data, null, 2);
+  } catch (err: any) {
+    console.error("Failed to load memory:", err.message);
     return "{}";
   }
 }
@@ -831,11 +852,13 @@ async function suggestMemoryFact(message: string, explicit = false): Promise<Pen
 // can't overwrite each other.
 function saveMemoryFact(key: string, value: string | number): boolean {
   if (pendingFiles.includes(MEMORY_FILE)) return false;
-  let json: any = {};
+  let json: any;
   try {
-    json = JSON.parse(fs.readFileSync(MEMORY_FILE, "utf8"));
-  } catch {
-    // Missing or unreadable — start a fresh file.
+    // A missing file starts fresh; one that can't be opened is left alone.
+    json = loadJsonSafely(MEMORY_FILE, MEMORY_BACKUPS).data ?? {};
+  } catch (err: any) {
+    console.error("[memory] Not saved, memory.json couldn't be opened:", err.message);
+    return false;
   }
   json.facts = json.facts && typeof json.facts === "object" ? json.facts : {};
   json.facts[key] = value;
@@ -2303,7 +2326,7 @@ function saveAdminPin(pin: string | null): void {
     return;
   }
   const salt = randomBytes(16).toString("hex");
-  fs.writeFileSync(ADMIN_FILE, JSON.stringify({ salt, hash: scryptSync(pin, salt, 32).toString("hex") }));
+  writeFileSafely(ADMIN_FILE, JSON.stringify({ salt, hash: scryptSync(pin, salt, 32).toString("hex") }));
 }
 
 function adminPinMatches(pin: string): boolean {
@@ -2425,7 +2448,7 @@ const VOICE_TEACH_PATTERN = /\b(?:learn|remember|memori[sz]e|enrol+|register|tea
 // seconds so you can learn my voice" (or "...scan my face so you can recognise
 // me"): explaining or arguing about it, not asking for it. The phrase is in
 // there, but nothing should start.
-const NOT_A_REQUEST = /\bso (?:that )?you can\b|\bthat'?s why\b|\bwhy you\b|\byou (?:asked|told|said|wanted|made|did|were)\b|\byou(?:'ve| already| definitely)\b|\byou have(?! to)\b/i;
+const NOT_A_REQUEST = /\bso (?:that )?you can\b|\bthat'?s why\b|\bwhy you\b|\byou (?:asked|told|said|wanted|made|did|were)\b|\byou(?:'ve| already| definitely)\b|\byou have(?! to)\b|\b(?:wasn'?t|was not|didn'?t|did not|am not|i'?m not|not) (?:ask(?:ing|ed)?|tell(?:ing)?|want(?:ing|ed)?|mean(?:ing|t)?) (?:for )?(?:you|him|noah)\b|\b(?:don'?t|do not|never|stop|no need to)\s+(?:(?:want|need) (?:you )?to\s+)?(?:try(?:ing)? to\s+)?(?:learn(?:ing)?|scan(?:ning)?|remember(?:ing)?|memori[sz](?:e|ing)|enrol+(?:ing)?|register(?:ing)?|record(?:ing)?|sav(?:e|ing)|teach(?:ing)?|forget(?:ting)?(?! to\b)|delet(?:e|ing)|remov(?:e|ing)|eras(?:e|ing)|wip(?:e|ing))\b/i;
 // The 4B sometimes files a plain statement ("I gave you facial recognition so
 // you know who I am") under FACES or VOICES. The canned lists are only for
 // questions and commands: no question mark, and not starting like a request.
@@ -3692,6 +3715,7 @@ app.get('/api/hud-metrics', async (_, res) => {
         proactiveGreeting = event.type === "known"
           ? `Welcome back, ${event.name}!`
           : "Someone I don't recognize just showed up.";
+        if (!requestInFlight) startNewSessionIfNewDay();
         conversationHistory.push(`Assistant: ${proactiveGreeting}`);
         saveHistory();
       }
@@ -4415,6 +4439,7 @@ app.get('/api/vision/live/status', async (_, res) => {
     if (["done", "cancelled", "error"].includes(s.phase) && s.id && justEnded && !recordedLiveEnrollments.has(s.id)) {
       recordedLiveEnrollments.add(s.id);
       if (pendingFaceConfirm?.kind === "live") pendingFaceConfirm = null;
+      if (!requestInFlight) startNewSessionIfNewDay();
       conversationHistory.push(`Assistant: ${s.message}`);
       saveHistory();
       s.announce = true;
@@ -4472,6 +4497,7 @@ app.post('/api/chat', async (req, res) => {
   // match this file's existing string[]-based history/archive format rather
   // than restructuring it.
   const channelTag = channel === "telegram" ? " (Telegram)" : "";
+  startNewSessionIfNewDay();
 
   // Streamed replies (web UI only — it sends stream: true; Telegram doesn't).
   // The body becomes NDJSON lines: {"type":"delta","text":...} while the
@@ -4728,7 +4754,10 @@ app.post('/api/chat', async (req, res) => {
     requestInFlight = false;
     return res.json({ response: reply, hasProposedChanges: false });
   };
-  const earlierTurn = lastIntentTurn;
+  // Only ever the message said just before this one: some are answered without
+  // being labelled, and a lesson about an older one would be wrong.
+  const lastSaid = [...conversationHistory].reverse().find(h => h.startsWith("User"))?.replace(/^User[^:]*:\s*/, "");
+  const earlierTurn = lastIntentTurn && lastIntentTurn.message === lastSaid ? lastIntentTurn : null;
   if (intent && intent !== "CORRECTION") lastIntentTurn = { message, intent, at: Date.now() };
   if (intent === "CORRECTION") {
     // Only the owner can teach him, and only about the message just before.
@@ -4775,6 +4804,7 @@ app.post('/api/chat', async (req, res) => {
       intent = "CHAT";
     }
     console.log(`[intent] ${intent} (not taken as a correction)`);
+    lastIntentTurn = { message, intent, at: Date.now() };
   }
 
   // "What have you learned from my corrections?" / "forget that lesson"
@@ -5690,7 +5720,7 @@ app.post('/api/chat', async (req, res) => {
     `Only say you have done something — searched, checked a website or the latest data, read a file, switched or turned off a model, changed anything — if it actually happened and its result is shown in this prompt. Never claim or promise an action you can't do in this reply; if the user tells you about a change they made (a new model, an upgrade), just acknowledge it.\n\n` +
     // Seen live: "I can't generate images directly" (he can), then "I'm
     // starting the mesh generation now" when nothing had started.
-    `You can recognise people by their voice, and by their face while the camera is on: "learn my voice" makes you listen for about 20 seconds and learn it, and while the camera sees one person you keep learning their voice as they talk to you. So never say you can't recognise voices. You never say whose voices or faces you have learned except to the owner. It is a soft guard, not a lock: a recording or a photo could fool it.\n\n` +
+    `You can recognise people by their voice, and by their face while the camera is on: "learn my voice" makes you listen for about 20 seconds and learn it, and while the camera sees one person you keep learning their voice as they talk to you. So never say you can't recognise voices. You never say whose voices or faces you have learned except to the owner. It is a soft guard, not a lock: a recording or a photo could fool it. Learning their voice while the camera sees them stops only when the camera is off; there is no other switch or command for it, so never invent one.\n\n` +
 
     `You can generate pictures and make 3D models, but only through your own tools, which start by themselves when the user asks plainly ("generate a picture of X", "make a 3D model of X") — they didn't start for this message, and nothing you write here can start them. So never say you are making, generating or starting one. If the user seems to want one, ask instead, naming it: "Want me to make a 3D model of X?" — a yes will start it.\n\n` +
     // Seen live: "they're fixed by the platform", "I don't have visibility
@@ -6730,7 +6760,7 @@ Now generate code for this request: "${message}"`;
         const todayNote = isToday ? `The current conversation (the chat history above) is also from today — use it too.\n` : "";
         recallContext = sessions.length > 0
           ? `--- ARCHIVED CONVERSATION FROM ${dateLabel}${channelLabel} ---\n` +
-            sessions.map(s => s.messages.join("\n")).join("\n---\n") +
+            sessions.map(s => clipForRecall(s.messages, Math.max(2000, Math.floor(16000 / sessions.length))).join("\n")).join("\n---\n") +
             `\n--- END ARCHIVED CONVERSATION ---\n` +
             `Every message between the markers above happened on ${dateLabel} — that is the true date of this whole block, no matter what other dates get mentioned in the conversation text itself (the user may have been asking about a different day within it). ` +
             `Answer the user's question about ${dateLabel} by summarizing what these messages show. Do not claim you have no record of ${dateLabel}: you are looking at it right now.\n` + todayNote + `\n`
@@ -6772,7 +6802,7 @@ Now generate code for this request: "${message}"`;
             .slice(-2);
           recallContext = recent.length > 0
             ? `--- MOST RECENT ARCHIVED CONVERSATIONS${channelLabel} ---\n` +
-              recent.map(s => `[${new Date(s.archivedAt).toDateString()}]\n${s.messages.slice(-60).join("\n")}`).join("\n---\n") +
+              recent.map(s => `[${new Date(s.archivedAt).toDateString()}]\n${clipForRecall(s.messages.slice(-60), 8000).join("\n")}`).join("\n---\n") +
               `\n--- END ARCHIVED CONVERSATIONS ---\nAnswer the user's question using these, together with the current conversation above.\n\n`
             : `--- NOTE: There are no archived conversations${channelLabel}. Answer from the current conversation above, or say you have no record. ---\n\n`;
         } else {
@@ -7264,11 +7294,6 @@ Now generate code for this request: "${message}"`;
         saveHistory();
       }
     }
-
-    if (conversationHistory.length > 40) {
-      conversationHistory =
-      conversationHistory.slice(-40);
-  }
 
     if (silentModificationFailure) {
       return res.json({
