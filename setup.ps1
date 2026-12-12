@@ -1,5 +1,5 @@
-# Sets Noah up after cloning: checks the PC, gets chat working, then asks about
-# each extra. Safe to run again - it skips what's done and repairs what isn't.
+# Sets Noah up after cloning: checks the PC and recommends an edition for its
+# graphics card, gets chat working, then asks about each extra. Safe to run again - it skips what's done and repairs what isn't.
 #
 #   powershell -ExecutionPolicy Bypass -File setup.ps1
 #
@@ -80,6 +80,44 @@ function Install-Torch($venvPython, [string[]]$packages) {
     return (Invoke-Tool $venvPython $install)
 }
 
+# Why this folder shouldn't be switched to another edition, or $null if it can be.
+function Get-SwitchBlocker {
+    if (-not (Test-Path -LiteralPath .git) -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
+        return "This isn't a git clone, so download the 8GB release instead: https://github.com/Noel-b02/N.O.A.H/releases"
+    }
+    if (git status --porcelain --untracked-files=no) { return "Files here have been changed, so it isn't switched for you." }
+    $ahead = git rev-list --count '@{upstream}..HEAD' 2>$null
+    if ($ahead -and [int]$ahead -gt 0) { return "This branch has commits of its own, so it isn't switched for you." }
+    return $null
+}
+
+# Asked even with -All or -ChatOnly: those are about extras, not about which
+# code you run. Switches, then starts the other edition's copy of this script.
+function Switch-ToSmallEdition {
+    $blocker = Get-SwitchBlocker
+    if ($blocker) {
+        Write-Note $blocker
+        return
+    }
+    if ((Read-Host "`nSwitch to the 8GB edition now, before anything is downloaded? [y/N]") -notmatch '^\s*y') {
+        Write-Note "Staying on the 16GB edition. To switch later: git checkout 8gb-edition"
+        return
+    }
+    if (-not (Invoke-Tool 'git' @('checkout', '8gb-edition'))) {
+        Write-Warn "Couldn't switch. Carrying on with the 16GB edition."
+        return
+    }
+    if ($DryRun) {
+        Write-Note "A real run would now start again as the 8GB edition. This dry run carries on as 16GB."
+        return
+    }
+    $again = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'setup.ps1'))
+    if ($All) { $again += '-All' }
+    if ($ChatOnly) { $again += '-ChatOnly' }
+    & powershell @again
+    exit $LASTEXITCODE
+}
+
 # ---------------------------------------------------------------- this PC
 Write-Title "Checking this PC"
 if ($DryRun) { Write-Note "Dry run: nothing will be changed." }
@@ -90,7 +128,9 @@ if ((Get-Content -LiteralPath README.md -Raw) -match 'Edition: (\d+)GB') { $edit
 $gpuMB = 0
 $torchIndex = $null
 if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-    $gpuMB = [int](@(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits)[0])
+    # With more than one card, the biggest is what counts.
+    $gpuMB = [int](@(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits) |
+        ForEach-Object { [int]$_ } | Measure-Object -Maximum).Maximum
     $header = (nvidia-smi) -join "`n"
     if ($header -match 'CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)') {
         $cuda = [int]$Matches[1] * 10 + [int]$Matches[2]
@@ -99,8 +139,17 @@ if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
         else { Write-Warn "Your NVIDIA driver is old (CUDA $($Matches[1]).$($Matches[2])). Update it, then run this again." }
     }
     Write-Note ("NVIDIA graphics card with {0:N0} GB of memory." -f ($gpuMB / 1024))
+    # A "16 GB" or "8 GB" card reports slightly under, hence the margins.
+    if ($gpuMB -lt 7500) {
+        Write-Warn "That's less than the 8 GB Noah is built for. Expect it to struggle; consider chat only (-ChatOnly)."
+    }
     if ($edition -eq 16 -and $gpuMB -lt 15000) {
-        Write-Warn "This is the 16GB edition. For your card, use the 8GB one: git checkout 8gb-edition"
+        Write-Warn "Recommended for this card: the 8GB edition. This folder holds the 16GB one."
+        Switch-ToSmallEdition
+    } elseif ($edition -eq 8 -and $gpuMB -ge 15000) {
+        Write-Warn "Your card can run the 16GB edition, which does more. To use it: git checkout master, then run this again."
+    } else {
+        Write-Note "The ${edition}GB edition, which is what's here, suits it."
     }
 } else {
     Write-Warn "No NVIDIA graphics card found. Chat will work but be slow, and pictures aren't offered."
