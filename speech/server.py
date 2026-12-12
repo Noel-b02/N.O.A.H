@@ -24,9 +24,9 @@ load_dotenv()
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small")
 WHISPER_DEVICE = os.environ.get("WHISPER_DEVICE", "cpu")
-WHISPER_COMPUTE_TYPE = os.environ.get(
-    "WHISPER_COMPUTE_TYPE",
-    "int8" if WHISPER_DEVICE == "cpu" else "float16",
+# "or", not a default argument: the example .env leaves this blank.
+WHISPER_COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE_TYPE") or (
+    "int8" if WHISPER_DEVICE == "cpu" else "float16"
 )
 
 KOKORO_LANG_CODE = os.environ.get("KOKORO_LANG_CODE", "b")

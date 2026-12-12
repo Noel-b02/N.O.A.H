@@ -153,6 +153,12 @@ memories/          conversation history/recall (gitignored — personal data)
 
 ## Setup
 
+On Windows, clone the repo, `git checkout 8gb-edition`, and run `setup.ps1`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File setup.ps1
+```
+
 See [`GETTING_STARTED.md`](GETTING_STARTED.md) for a full walkthrough —
 prerequisites, cloning, pulling the Ollama models Noah expects, and which
 of the optional subsystems below you actually need. Each subsystem also
