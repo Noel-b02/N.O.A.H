@@ -151,7 +151,7 @@ const CASES: C[] = [
 ];
 
 // The keyword lists as they are in server.ts, tried in the same order.
-const src = fs.readFileSync(new URL("../server.ts", import.meta.url), "utf8");
+const src = fs.readFileSync(`${__dirname}/../server.ts`, "utf8");
 const pattern = (name: string) => eval(src.match(new RegExp(`const ${name} = (/.*/[a-z]*);`))![1]) as RegExp;
 const KEYWORDS: [Intent, RegExp[]][] = [
   ["FACES", [pattern("FACE_LIST_PATTERN"), /\b(scan|remember|learn|forget|delete|enrol+)\b.{0,25}\bface\b|samples of me/i]],
