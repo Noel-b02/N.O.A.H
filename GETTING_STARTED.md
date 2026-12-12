@@ -16,7 +16,8 @@ else adds a capability on top:
 | SearXNG | No | Web search, news, recall of past conversations |
 | Speech service | No | Voice input/output |
 | Fusion 360 bridge | No | CAD generation (parametric + image-to-3D) |
-| Hunyuan3D-2 | No | The image-to-3D part of the above specifically |
+| Image generation | No | Pictures, photo restyling, editing 3D model files |
+| Hunyuan3D-2 | No | The image-to-3D part of the above. **Not included** because of its licence |
 | Bambu Lab printer | No | Slicing + printing a generated model, on top of Hunyuan3D-2 |
 | Vision service | No | Camera-based facial recognition (off by default even once set up — see VISION_SETUP.md) |
 | Telegram bot | No | Text/voice-note chat with Noah from anywhere, not just the local web UI — see TELEGRAM_SETUP.md |
@@ -83,8 +84,9 @@ Set up whichever of these you want, in any order:
 - [`VISION_SETUP.md`](VISION_SETUP.md) — camera-based facial recognition (read the Privacy section first)
 - [`TELEGRAM_SETUP.md`](TELEGRAM_SETUP.md) — text/voice-note chat with Noah from anywhere
 - [`FUSION_SETUP.md`](FUSION_SETUP.md) — CAD generation in Fusion 360
-  - [`HUNYUAN3D_SETUP.md`](HUNYUAN3D_SETUP.md) — needed on top of the above
-    specifically for "make me a model of X" style requests
+- [`IMAGE_SETUP.md`](IMAGE_SETUP.md) — pictures and photo restyling
+  - [`HUNYUAN3D_SETUP.md`](HUNYUAN3D_SETUP.md) — "make me a model of X"
+    requests. Not included: read why before you download it
     - [`PRINTER_SETUP.md`](PRINTER_SETUP.md) — needed on top of Hunyuan3D-2
       to actually slice and print a generated model on a Bambu Lab printer
 

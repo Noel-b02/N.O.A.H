@@ -1,49 +1,38 @@
-# Hunyuan3D-2 setup (one-time)
+# 3D model generation (optional, not included)
 
-Lets Noah turn a described real-world subject (e.g. "a model of a fox") into
-an actual mesh by finding a reference image and running it through
-[Hunyuan3D-2](https://github.com/Tencent/Hunyuan3D-2) (Tencent, real
-generative model with texture-capable output). This is separate from the
-parametric Fusion 360 code-generation pipeline (`FUSION_SETUP.md`) — that
-one is for simple shapes described in words (boxes, cylinders); this one is
-for recognizable objects/characters found via a reference photo.
+**Noah doesn't come with 3D model generation.** It uses Tencent's
+[Hunyuan3D 2.0](https://github.com/Tencent/Hunyuan3D-2), whose licence says it
+**does not apply in the European Union, the United Kingdom or South Korea**,
+so we don't distribute it.
 
-The repo is already vendored at `image23d/Hunyuan3D-2/`. It needs its own
-venv, kept separate from the speech service's — the two pull in different,
-sometimes conflicting native-dependency versions of `torch`.
+- If you're in one of those places, you aren't licensed to use it. Skip this
+  guide.
+- If you're elsewhere, read [Tencent's licence](https://github.com/Tencent/Hunyuan3D-2/blob/main/LICENSE)
+  yourself first. It has conditions beyond where you are, and it covers what
+  you make with the model too.
 
-This covers the **shape-only** path (what `run_shape_only.py` and
-`run_multiview.py` actually use today — no texture/color, just geometry).
-The full texture+paint pipeline needs a separately-compiled CUDA rasterizer
-and ~16GB VRAM; see `IMAGE_GEN_ROADMAP.md` for that.
+Everything else in Noah works without it: chat, voice, pictures and simple
+shapes in Fusion 360. Asked for a model of a real subject, Noah says this
+part isn't installed.
 
-## 1. Create the venv and install dependencies
+With it, "a model of a fox" finds a reference photo and turns it into a mesh.
+This edition makes the shape only, with no colour, which peaks at about 6GB of
+graphics memory.
 
-```bash
-cd image23d/Hunyuan3D-2
-python -m venv venv
-venv\Scripts\activate
-pip install --upgrade pip setuptools
-```
+## 1. Get the code
 
-Install PyTorch with CUDA support first (same reasoning as `SPEECH_SETUP.md`
-— the plain `torch` PyPI wheel is CPU-only). Match this to your driver's
-CUDA support:
+First do `IMAGE_SETUP.md`. Then, from the repo root:
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cu130
+git clone https://github.com/Tencent/Hunyuan3D-2.git image23d/Hunyuan3D-2
+image23d\venv\Scripts\activate
+pip install -r image23d\Hunyuan3D-2\requirements.txt
+pip install -e image23d\Hunyuan3D-2
 ```
 
-Then the rest of the dependencies (`requirements.txt` has `torch`/`torchvision`
-commented out on purpose — see the comment there):
-
-```bash
-pip install -r requirements.txt
-pip install -e .
-```
-
-The `pip install -e .` is what makes the `hy3dgen` package importable —
-without it, `run_shape_only.py`/`run_multiview.py` fail on `import hy3dgen`.
+The folder is git-ignored, so it stays yours. Restart Noah afterwards. This
+guide was written against the version of Tencent's code from August 2026; a
+newer one may differ.
 
 ## 2. First run downloads the model weights
 
@@ -62,7 +51,7 @@ outside of Noah, set that env var yourself too.
 ## 3. Verify it works standalone
 
 ```bash
-venv\Scripts\python run_shape_only.py <path-to-an-image.jpg> output_test.obj
+image23d\venv\Scripts\python image23d\run_shape_only.py <path-to-an-image.jpg> output_test.obj
 ```
 
 Should produce `output_test.obj`. Expect several minutes on the first run

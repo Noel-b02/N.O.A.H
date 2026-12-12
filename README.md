@@ -6,14 +6,15 @@
 
 **Edition: 8GB** — built and tuned to run within an 8GB VRAM budget (shape-
 only mesh generation, GPU-exclusive locking between Ollama and generation
-tasks). The 16GB edition, on `master`, adds the full texture+paint
+tasks). The image-to-3D part is optional and not included, see
+`HUNYUAN3D_SETUP.md`. The 16GB edition, on `master`, adds the full texture+paint
 pipeline, novel-view synthesis and pose-guided generation — see
 `IMAGE_GEN_ROADMAP.md`.
 
 **N.O.A.H.** (Noel's Operational AI Helper) is a local-first AI agent — not
 a chatbot wrapped around an API call. It combines conversational AI,
-persistent memory, web search, speech, CAD automation, image-to-3D
-generation, and 3D printing, plus supervised self-modification of its own
+persistent memory, web search, speech, pictures, CAD automation,
+optional image-to-3D generation, and 3D printing, plus supervised self-modification of its own
 source code, into one system that runs entirely on your own hardware:
 local LLM (via [Ollama](https://ollama.com)), local web search (via
 [SearXNG](https://github.com/searxng/searxng)), local speech-to-text and
@@ -38,7 +39,9 @@ to a third-party API by default.
   - *Parametric*: describe simple geometry in words ("a 40mm cube with a
     10mm hole through it") and Noah generates and executes Fusion API code
     directly in your open document.
-  - *Image-to-3D*: ask for a model of a real subject ("a model of a fox")
+  - *Image-to-3D* (**optional, not included**: the model's licence doesn't
+    apply in the UK, EU or South Korea — see `HUNYUAN3D_SETUP.md`): ask for
+    a model of a real subject ("a model of a fox")
     and Noah finds or generates reference photos, runs them through a local
     image-to-3D model ([Hunyuan3D-2](https://github.com/Tencent/Hunyuan3D-2)),
     and imports the resulting mesh — including an experimental multiview mode
@@ -140,8 +143,9 @@ agent.ts           Agent mode — adaptive multi-step goal execution
 ollama.ts          Standalone Ollama caller shared by agent.ts and server.ts
 search.ts          Standalone web search (SearXNG) shared by agent.ts and server.ts
 fusion-bridge/      Fusion 360 add-in (NoahFusionBridge) — executes CAD code
-image23d/          Hunyuan3D-2, vendored, for image-to-3D generation; also
-                   mesh repair (repair_mesh.py) ahead of Fusion import/print
+image23d/          image generation and restyling, mesh repair ahead of Fusion
+                   import/print, and the 3D generation scripts (Tencent's
+                   Hunyuan3D-2 itself isn't included)
 searxng/           SearXNG config for the local search container
 scripts/           startup helpers (auto-launch Ollama/SearXNG if not running)
 memories/          conversation history/recall (gitignored — personal data)
@@ -157,11 +161,12 @@ has its own detailed one-time setup doc:
 1. [`SEARXNG_SETUP.md`](SEARXNG_SETUP.md) — local search container
 2. [`SPEECH_SETUP.md`](SPEECH_SETUP.md) — Whisper + Kokoro venv
 3. [`FUSION_SETUP.md`](FUSION_SETUP.md) — the Fusion 360 add-in
-4. [`HUNYUAN3D_SETUP.md`](HUNYUAN3D_SETUP.md) — the Hunyuan3D-2 venv
-5. [`PRINTER_SETUP.md`](PRINTER_SETUP.md) — slicing + printing on a Bambu Lab printer
-6. [`VISION_SETUP.md`](VISION_SETUP.md) — camera-based facial recognition (off by default — read its Privacy section first)
-7. [`TELEGRAM_SETUP.md`](TELEGRAM_SETUP.md) — text/voice-note chat with Noah from anywhere
-8. [`MCP_SETUP.md`](MCP_SETUP.md) — connect MCP servers for tool use (optional)
+4. [`IMAGE_SETUP.md`](IMAGE_SETUP.md) — pictures, photo restyling and model editing
+5. [`HUNYUAN3D_SETUP.md`](HUNYUAN3D_SETUP.md) — 3D model generation (optional, not included)
+6. [`PRINTER_SETUP.md`](PRINTER_SETUP.md) — slicing + printing on a Bambu Lab printer
+7. [`VISION_SETUP.md`](VISION_SETUP.md) — camera-based facial recognition (off by default — read its Privacy section first)
+8. [`TELEGRAM_SETUP.md`](TELEGRAM_SETUP.md) — text/voice-note chat with Noah from anywhere
+9. [`MCP_SETUP.md`](MCP_SETUP.md) — connect MCP servers for tool use (optional)
 
 `npm run dev` uses `tsx watch` and auto-reloads on file changes — what you
 want day to day. `npm start` runs the compiled build (`npm run build`

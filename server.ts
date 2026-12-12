@@ -69,12 +69,22 @@ const BAMBU_FILAMENT_PROFILE = process.env.BAMBU_FILAMENT_PROFILE ?? "";
 
 const IMAGE23D_DIR = path.join(__dirname, "image23d");
 const IMAGE23D_TMP_DIR = path.join(IMAGE23D_DIR, "tmp");
-// Needs ~6GB VRAM in shape-only mode, so it runs exclusively (Ollama
-// unloaded, speech service stopped) rather than alongside them.
+// Image-to-3D uses Tencent's Hunyuan3D-2, which isn't part of this repo: its
+// licence doesn't allow sharing it everywhere, so people who may use it
+// download it into this folder (HUNYUAN3D_SETUP.md). Everything else here
+// works without it. Needs ~6GB VRAM in shape-only mode, so it runs
+// exclusively (Ollama unloaded, speech service stopped).
 const HUNYUAN3D_DIR = path.join(IMAGE23D_DIR, "Hunyuan3D-2");
-const HUNYUAN3D_PYTHON = path.join(HUNYUAN3D_DIR, "venv", "Scripts", "python.exe");
-// Plain SDXL text-to-image, reusing the Hunyuan3D-2 venv (diffusers/torch
-// are already installed there). Peaks around 6GB VRAM, so it runs through
+const has3DModel = () => fs.existsSync(path.join(HUNYUAN3D_DIR, "hy3dgen"));
+const NO_3D_REPLY = "I can't make a 3D model of a real subject: that part isn't installed. It's left out because of its licence, and HUNYUAN3D_SETUP.md explains. I can still build simple shapes in Fusion 360.";
+// One Python environment for all the image work (IMAGE_SETUP.md). Older
+// installs have it inside the Hunyuan3D-2 folder, and it's still found there.
+const IMAGE_PYTHON = [path.join(IMAGE23D_DIR, "venv"), path.join(HUNYUAN3D_DIR, "venv")]
+  .map(venv => path.join(venv, "Scripts", "python.exe"))
+  .find(p => fs.existsSync(p)) ?? path.join(IMAGE23D_DIR, "venv", "Scripts", "python.exe");
+const SHAPE_SCRIPT = path.join(IMAGE23D_DIR, "run_shape_only.py");
+const MULTIVIEW_SCRIPT = path.join(IMAGE23D_DIR, "run_multiview.py");
+// Plain SDXL text-to-image. Peaks around 6GB VRAM, so it runs through
 // withGpuExclusive like mesh generation does.
 const IMAGE_GEN_SCRIPT = path.join(IMAGE23D_DIR, "generate_image.py");
 // SDXL img2img restyling of an attached photo — same base model/venv as
@@ -2620,7 +2630,7 @@ function extractSimplifyPercent(message: string): number {
 function scaleMeshToTargetSize(meshPath: string, targetSizeCm: number): Promise<string | null> {
   return new Promise((resolve) => {
     const scaledPath = meshPath.replace(/\.obj$/i, "_scaled.obj");
-    const child = spawn(HUNYUAN3D_PYTHON, [path.join(IMAGE23D_DIR, "scale_mesh.py"), meshPath, String(targetSizeCm), scaledPath]);
+    const child = spawn(IMAGE_PYTHON, [path.join(IMAGE23D_DIR, "scale_mesh.py"), meshPath, String(targetSizeCm), scaledPath]);
     let stderr = "";
     child.stderr.on("data", (d) => { stderr += d.toString(); });
     child.on("error", (err) => {
@@ -2650,7 +2660,7 @@ function convertMeshToGlb(meshPath: string, outputPath: string): Promise<boolean
   // yet. Same class of bug as saveHistory()/writeFile() earlier.
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   return new Promise((resolve) => {
-    const child = spawn(HUNYUAN3D_PYTHON, [path.join(IMAGE23D_DIR, "convert_to_glb.py"), meshPath, outputPath]);
+    const child = spawn(IMAGE_PYTHON, [path.join(IMAGE23D_DIR, "convert_to_glb.py"), meshPath, outputPath]);
     let stderr = "";
     child.stderr.on("data", (d) => { stderr += d.toString(); });
     child.on("error", (err) => {
@@ -2681,7 +2691,7 @@ function editMesh(
   return new Promise((resolve) => {
     const args = [path.join(IMAGE23D_DIR, "edit_mesh.py"), meshPath, outputPath, operation];
     if (param !== undefined) args.push(param);
-    const child = spawn(HUNYUAN3D_PYTHON, args);
+    const child = spawn(IMAGE_PYTHON, args);
     let stderr = "";
     child.stderr.on("data", (d) => { stderr += d.toString(); });
     child.on("error", (err) => {
@@ -2722,7 +2732,7 @@ function repairMesh(meshPath: string): Promise<{ outputPath: string; report: Mes
   jobStep("cleaning up the mesh");
   return new Promise((resolve) => {
     const repairedPath = meshPath.replace(/\.obj$/i, "_repaired.obj");
-    const child = spawn(HUNYUAN3D_PYTHON, [path.join(IMAGE23D_DIR, "repair_mesh.py"), meshPath, repairedPath]);
+    const child = spawn(IMAGE_PYTHON, [path.join(IMAGE23D_DIR, "repair_mesh.py"), meshPath, repairedPath]);
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => { stdout += d.toString(); });
@@ -3019,12 +3029,12 @@ interface GeneratedImageResult {
 function generateImage(prompt: string, outputPath: string): Promise<GeneratedImageResult> {
   jobStep("drawing the picture");
   return new Promise((resolve) => {
-    if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
-      resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
+    if (!fs.existsSync(IMAGE_PYTHON)) {
+      resolve({ success: false, error: `Image Python environment not found at ${IMAGE_PYTHON} — see IMAGE_SETUP.md.` });
       return;
     }
 
-    const child = spawn(HUNYUAN3D_PYTHON, [IMAGE_GEN_SCRIPT, prompt, outputPath], {
+    const child = spawn(IMAGE_PYTHON, [IMAGE_GEN_SCRIPT, prompt, outputPath], {
       env: { ...process.env, HF_HUB_DISABLE_XET: "1" }
     });
 
@@ -3062,12 +3072,12 @@ function generateImage(prompt: string, outputPath: string): Promise<GeneratedIma
 function editImage(inputPath: string, prompt: string, outputPath: string): Promise<GeneratedImageResult> {
   jobStep("restyling the photo");
   return new Promise((resolve) => {
-    if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
-      resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
+    if (!fs.existsSync(IMAGE_PYTHON)) {
+      resolve({ success: false, error: `Image Python environment not found at ${IMAGE_PYTHON} — see IMAGE_SETUP.md.` });
       return;
     }
 
-    const child = spawn(HUNYUAN3D_PYTHON, [IMAGE_EDIT_SCRIPT, inputPath, prompt, outputPath], {
+    const child = spawn(IMAGE_PYTHON, [IMAGE_EDIT_SCRIPT, inputPath, prompt, outputPath], {
       env: { ...process.env, HF_HUB_DISABLE_XET: "1" }
     });
 
@@ -3366,8 +3376,8 @@ interface MeshGenerationResult {
 function generateMeshWithHunyuan3D(imagePath: string): Promise<MeshGenerationResult> {
   jobStep("building the 3D shape");
   return new Promise((resolve) => {
-    if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
-      resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
+    if (!fs.existsSync(IMAGE_PYTHON)) {
+      resolve({ success: false, error: `Image Python environment not found at ${IMAGE_PYTHON} — see IMAGE_SETUP.md.` });
       return;
     }
 
@@ -3376,7 +3386,7 @@ function generateMeshWithHunyuan3D(imagePath: string): Promise<MeshGenerationRes
     // (confirmed directly). trimesh infers export format from the
     // extension, so this alone is enough to fix it.
     const outputPath = path.join(IMAGE23D_TMP_DIR, `${Date.now()}_hunyuan.obj`);
-    const child = spawn(HUNYUAN3D_PYTHON, ["run_shape_only.py", imagePath, outputPath], {
+    const child = spawn(IMAGE_PYTHON, [SHAPE_SCRIPT, imagePath, outputPath], {
       cwd: HUNYUAN3D_DIR,
       // Hugging Face's newer "Xet" transfer backend has a well-documented
       // stalling bug on large files (confirmed directly — a multi-GB weight
@@ -3426,13 +3436,13 @@ function generateMeshWithHunyuan3D(imagePath: string): Promise<MeshGenerationRes
 function generateMeshWithHunyuan3DMultiview(frontPath: string, leftPath: string, backPath: string): Promise<MeshGenerationResult> {
   jobStep("building the 3D shape");
   return new Promise((resolve) => {
-    if (!fs.existsSync(HUNYUAN3D_PYTHON)) {
-      resolve({ success: false, error: `Hunyuan3D venv not found at ${HUNYUAN3D_PYTHON}.` });
+    if (!fs.existsSync(IMAGE_PYTHON)) {
+      resolve({ success: false, error: `Image Python environment not found at ${IMAGE_PYTHON} — see IMAGE_SETUP.md.` });
       return;
     }
 
     const outputPath = path.join(IMAGE23D_TMP_DIR, `${Date.now()}_hunyuan_mv.obj`);
-    const child = spawn(HUNYUAN3D_PYTHON, ["run_multiview.py", frontPath, leftPath, backPath, outputPath], {
+    const child = spawn(IMAGE_PYTHON, [MULTIVIEW_SCRIPT, frontPath, leftPath, backPath, outputPath], {
       cwd: HUNYUAN3D_DIR,
       env: { ...process.env, HF_HUB_DISABLE_XET: "1" }
     });
@@ -5542,6 +5552,7 @@ app.post('/api/chat', async (req, res) => {
     // starting the mesh generation now" when nothing had started.
     `You can recognise people by their voice, and by their face while the camera is on: "learn my voice" makes you listen for about 20 seconds and learn it, and while the camera sees one person you keep learning their voice as they talk to you. So never say you can't recognise voices. You never say whose voices or faces you have learned except to the owner. It is a soft guard, not a lock: a recording or a photo could fool it. Learning their voice while the camera sees them stops only when the camera is off; there is no other switch or command for it, so never invent one.\n\n` +
 
+    (has3DModel() ? "" : `You cannot make 3D models of real subjects: that part isn't installed, because the licence of the 3D model software doesn't allow it to be shipped with you (it has nothing to do with what is being modelled). Never offer to, whatever follows. `) +
     `You can generate pictures and make 3D models, but only through your own tools, which start by themselves when the user asks plainly ("generate a picture of X", "make a 3D model of X") — they didn't start for this message, and nothing you write here can start them. So never say you are making, generating or starting one. If the user seems to want one, ask instead, naming it: "Want me to make a 3D model of X?" — a yes will start it.\n\n` +
     // Seen live: "they're fixed by the platform", "I don't have visibility
     // into my system instructions" — both false.
@@ -5849,6 +5860,13 @@ Now generate code for this request: "${message}"`;
     // geometry), so there's no CAD code to generate — instead find a
     // reference photo, run it through the local Hunyuan3D-2 model to get a
     // mesh, then import that mesh directly into the Fusion document.
+    if (looksLikeImageFusionRequest && !has3DModel()) {
+      conversationHistory.push(`Assistant: ${NO_3D_REPLY}`);
+      saveHistory();
+      clearTimeout(timeout);
+      return res.json({ response: NO_3D_REPLY, hasProposedChanges: false });
+    }
+
     if (looksLikeImageFusionRequest) {
       const subject = extractFusionSubject(message);
       const targetSizeCm = extractTargetSizeCm(message);
@@ -6900,7 +6918,14 @@ Now generate code for this request: "${message}"`;
     // pipelines return earlier). A reply that says one is being made becomes
     // an honest offer; an offer is remembered so "yes" really makes it.
     const madeInReply = !wantsModification && !hasAnyProposal && !isPureJsonResponse ? generationInReply(aiResponse) : null;
-    if (madeInReply) {
+    if (madeInReply?.kind === "3D" && !has3DModel()) {
+      if (canStream) streamWrite({ type: "reset", status: "One moment..." });
+      // A claim is wrong from start to finish. An offer is usually one sentence
+      // on the end of a real answer, so only that goes.
+      aiResponse = madeInReply.claim
+        ? NO_3D_REPLY
+        : aiResponse.split(/(?<=[.!?])\s+/).filter(line => !GENERATION_OFFER["3D"].test(line)).join(" ") || NO_3D_REPLY;
+    } else if (madeInReply) {
       const request = await generationRequestFor(madeInReply.kind, aiResponse);
       if (request) {
         pendingGenerationOffer = { request, createdAt: Date.now() };

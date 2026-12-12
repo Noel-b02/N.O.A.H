@@ -56,7 +56,8 @@ real-world subject:
   routed instead through the image-to-3D pipeline: Noah searches the web for
   a reference photo, runs it through a local Hunyuan3D-2 model to get a mesh,
   then imports that mesh into the document via the bridge's `/import-mesh`
-  endpoint. Requires the separate one-time setup in `HUNYUAN3D_SETUP.md`.
+  endpoint. Hunyuan3D-2 isn't included with Noah; `HUNYUAN3D_SETUP.md`
+  explains why and how to add it.
   Quality is far rougher than a hand-modeled asset, and the mesh isn't
   real-world scaled — check `IMAGE23D_SETUP.md`'s known limitations before
   relying on it. You can ask for a target size in the same request (e.g.
