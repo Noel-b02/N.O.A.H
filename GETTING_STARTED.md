@@ -125,8 +125,8 @@ chat assistant already, independent of whichever optional pieces you did
 or didn't set up.
 
 Noah has no password, so it only answers on the PC it runs on. Other devices
-on your network can't open it; use the Telegram bridge to reach it from
-elsewhere.
+on your network can't open it directly; see
+[Using Noah from another device](#using-noah-from-another-device).
 
 `npm run dev` uses `tsx watch` and auto-reloads on file changes, so it's
 what you want for actually working on the project. `npm run build` then
@@ -155,6 +155,42 @@ vision services), and `Noah.exe --quit` asks a running copy to quit. Output
 goes to `logs/noah.log`.
 If Noah is already running (say, from a dev terminal), the launcher just
 opens the UI instead of starting a second copy.
+
+## Using Noah from another device
+
+For messages and voice notes, the [Telegram bridge](TELEGRAM_SETUP.md) is
+enough. To open Noah's own page on your phone or another computer, use
+[Tailscale](https://tailscale.com), which makes a private, encrypted network
+between your devices. It's free for personal use.
+
+1. Install it on the PC that runs Noah, then sign in from its tray icon:
+
+   ```powershell
+   winget install --id Tailscale.Tailscale --exact
+   ```
+
+2. Install the Tailscale app on the other device and sign in to the same
+   account.
+3. In a new terminal on the PC, share Noah with your devices:
+
+   ```powershell
+   tailscale serve --bg 3000
+   ```
+
+   The first time, it may print a link to switch on Serve and HTTPS. Open it,
+   approve, and leave **Funnel** off, as that would put Noah on the public
+   internet. HTTPS lists your PC's Tailscale name in a public certificate log,
+   so rename the machine first if the name includes anything personal.
+4. With Tailscale switched on, open the `https://` address it prints on the
+   other device.
+
+Noah has to be running on the PC, so minimise its window rather than closing
+it. Sharing stays on after a restart; `tailscale serve --https=443 off` stops
+it.
+
+Every device on your Tailscale network gets full access to Noah, including the
+camera and approving changes. If other people are on that network, don't share
+Noah this way.
 
 ## Troubleshooting
 
