@@ -2,7 +2,7 @@
 //   npx tsx scripts/modelcheck.ts
 import {
   fitTargetOf, checkSizeAnswer, parseModelCommand, nextCopyName, safeModelName,
-  modelWords, swapReferentForIt, cleanLook, isBodyTarget } from "../modelEdit";
+  modelWords, swapReferentForIt, cleanLook, isBodyTarget, replaceEditOffer } from "../modelEdit";
 
 let failed = 0;
 function expect(message: string, want: string | null, copy?: boolean | null) {
@@ -185,6 +185,16 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
   eq("look: empty", cleanLook("   "), "");
   eq("look: too long", cleanLook("x".repeat(200)), "");
 
+  eq("offer: seen live", replaceEditOffer("I can resize the whole model by 10%, which will increase the opening size proportionally, but it won't add a hole. Want me to do that now?"),
+    'I can resize the whole model by 10%, which will increase the opening size proportionally, but it won\'t add a hole. Say exactly what to change, like "make it 10% bigger" or "make it 330mm long", and I\'ll do it.');
+  eq("offer: only one sentence", replaceEditOffer("Shall I go ahead and scale it?"), 'Say exactly what to change, like "make it 10% bigger" or "make it 330mm long", and I\'ll do it.');
+  eq("offer: would you like", replaceEditOffer("That's a big file. Would you like me to shrink it to fit?")?.endsWith("and I'll do it."), true);
+  eq("offer: a new model isn't an edit", replaceEditOffer("I can generate a new ring from scratch. Want me to make a new one?"), null);
+  eq("offer: a search isn't an edit", replaceEditOffer("Want me to look up the size and adjust it?"), null);
+  eq("offer: printing isn't an edit", replaceEditOffer("It's ready. Want me to print it?"), null);
+  eq("offer: a statement", replaceEditOffer("I can resize it if you give me a size."), null);
+  eq("offer: question that isn't an offer", replaceEditOffer("Is it the opening you want to resize?"), null);
+  eq("offer: mid-reply offer is left alone", replaceEditOffer("Want me to do that now? It takes a second."), null);
   eq("body: finger", isBodyTarget("average man's ring finger"), true);
   eq("body: wrist", isBodyTarget("my wrist"), true);
   eq("body: a product", isBodyTarget("rtx 3060ti x trio"), false);
