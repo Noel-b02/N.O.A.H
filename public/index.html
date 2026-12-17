@@ -366,6 +366,7 @@
           <h2 class="text-xs font-black text-cyan-400 tracking-widest uppercase">MESH PREVIEW</h2>
           <p id="model-viewer-subject" class="text-[9px] text-slate-500 mt-1 uppercase tracking-widest font-mono">—</p>
           <p id="model-viewer-size" class="hidden text-[10px] text-cyan-300/80 mt-1 font-mono"></p>
+          <p id="model-viewer-pick" class="hidden text-[10px] text-slate-400 mt-1 font-mono leading-snug"></p>
         </div>
         <button onclick="closeModelViewerPanel()" class="text-slate-500 hover:text-cyan-400 text-xs font-mono">✕</button>
       </div>
@@ -618,6 +619,7 @@
       modelToolsEl.classList.toggle('hidden', !editable);
       modelToolsEl.classList.toggle('flex', !!editable);
       modelUndoBtn.classList.toggle('hidden', !canUndo);
+      partPicker.setEditable(!!editable);
     }
 
     function openModelViewerPanel(modelId, modelUrl, subject, saved = false) {
@@ -660,7 +662,134 @@
       modelViewerPanel.classList.add('hidden');
       modelViewerEl.removeAttribute('src');
       currentModelId = null;
+      partPicker.setEditable(false);
     }
+
+    // Picking a part of a model you brought in. Hover lights the part under the mouse, a click picks it,
+    // Shift+click picks the whole separate piece it belongs to, and a double-click (or Esc) goes back to
+    // the whole model. What is picked goes along with your next message, so "make this wall 10mm tall"
+    // means that wall. The server cut the viewer file into one material per part (image23d/mesh_parts.py)
+    // and wrote the list of parts beside it (<file>.parts.json), so lighting one up needs no round trip.
+    const partPicker = (() => {
+      const HOVER = [0, 0.7, 1, 1], PICKED = [1, 0.55, 0, 1];
+      const labelEl = document.getElementById('model-viewer-pick');
+      let editable = false, list = null, loaded = false;
+      let materials = new Map(), normal = new Map();     // part id -> material / its usual colour
+      let hover = null, picked = null;                   // { scope, id, ids, label }
+      let down = null, frame = 0, lastMove = null, token = 0;
+
+      const partById = id => list && list.parts.find(p => p.id === id);
+      const pieceById = id => list && list.pieces.find(p => p.id === id);
+
+      function target(partId, wholePiece) {
+        const part = partById(partId);
+        if (!part) return null;
+        const piece = part.piece >= 0 ? pieceById(part.piece) : null;
+        if (wholePiece && piece) return { scope: 'piece', id: piece.id, ids: piece.parts, label: piece.label };
+        return { scope: 'part', id: part.id, ids: [part.id], label: part.label, piece: piece };
+      }
+
+      function paint() {
+        for (const [id, m] of materials) m.pbrMetallicRoughness.setBaseColorFactor(normal.get(id));
+        if (hover) hover.ids.forEach(id => materials.get(id)?.pbrMetallicRoughness.setBaseColorFactor(HOVER));
+        if (picked) picked.ids.forEach(id => materials.get(id)?.pbrMetallicRoughness.setBaseColorFactor(PICKED));
+        modelViewerEl.style.cursor = hover ? 'pointer' : '';
+        say();
+      }
+
+      function say() {
+        const on = editable && materials.size > 0;
+        labelEl.classList.toggle('hidden', !on);
+        if (!on) return;
+        const several = h => h && h.scope === 'part' && h.piece && h.piece.parts.length > 1;
+        labelEl.textContent = hover
+          ? 'Click to pick: ' + hover.label + (several(hover) ? '  ·  Shift+click: its whole piece' : '')
+          : picked
+            ? 'Picked: ' + picked.label + '  ·  double-click the model (or Esc) to pick all of it'
+            : 'Hover a part to light it up, click to pick it, double-click to pick the whole model.';
+        labelEl.classList.toggle('text-amber-300', !!picked && !hover);
+        labelEl.classList.toggle('text-slate-400', !picked || !!hover);
+      }
+
+      function reset() {
+        hover = null; picked = null; list = null; loaded = false; materials = new Map(); normal = new Map();
+        token++;
+        modelViewerEl.style.cursor = '';
+        labelEl.classList.add('hidden');
+      }
+
+      async function prepare() {
+        if (!editable || !loaded || list) return;
+        const src = modelViewerEl.getAttribute('src');
+        const mine = ++token;
+        try {
+          const res = await fetch(src + '.parts.json');
+          if (!res.ok) return;
+          const data = await res.json();
+          if (mine !== token || !modelViewerEl.model) return;
+          const found = new Map(), colours = new Map();
+          for (const m of modelViewerEl.model.materials) {
+            const hit = /^part-(\d+)$/.exec(m.name || '');
+            if (hit) { found.set(Number(hit[1]), m); colours.set(Number(hit[1]), [...m.pbrMetallicRoughness.baseColorFactor]); }
+          }
+          if (found.size === 0) return;
+          list = data; materials = found; normal = colours;
+          paint();
+        } catch (err) { console.warn('No parts list for this model:', err); }
+      }
+
+      function partUnder(e) {
+        const m = modelViewerEl.materialFromPoint(e.clientX, e.clientY);    // takes viewport coordinates
+        const hit = m && /^part-(\d+)$/.exec(m.name || '');
+        return hit ? Number(hit[1]) : null;
+      }
+
+      function look() {
+        frame = 0;
+        const e = lastMove;
+        if (!e || !list) return;
+        const id = e.buttons ? null : partUnder(e);          // dragging the camera isn't hovering
+        const next = id === null ? null : target(id, e.shiftKey);
+        if ((next && hover && next.scope === hover.scope && next.id === hover.id) || (!next && !hover)) return;
+        hover = next;
+        paint();
+      }
+
+      modelViewerEl.addEventListener('load', () => { reset(); loaded = true; prepare(); });
+      modelViewerEl.addEventListener('pointermove', e => {
+        if (!list) return;
+        lastMove = e;
+        if (!frame) frame = requestAnimationFrame(look);
+      });
+      modelViewerEl.addEventListener('pointerleave', () => { if (hover) { hover = null; paint(); } });
+      modelViewerEl.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY }; });
+      modelViewerEl.addEventListener('click', e => {
+        if (!list || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5) return;   // that was a drag
+        const id = partUnder(e);
+        if (id === null) return;
+        picked = target(id, e.shiftKey);
+        paint();
+      });
+      modelViewerEl.addEventListener('dblclick', () => { if (picked) { picked = null; paint(); } });
+      document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && picked && !modelViewerPanel.classList.contains('hidden')) { picked = null; paint(); }
+      });
+
+      return {
+        setEditable(on) {
+          editable = on;
+          // Spinning models are hard to point at; models you brought in hold still.
+          if (on) modelViewerEl.removeAttribute('auto-rotate'); else modelViewerEl.setAttribute('auto-rotate', '');
+          // The viewer's own double-tap re-centres and zooms to the spot you tapped; double-click here means "pick it all".
+          modelViewerEl.toggleAttribute('disable-tap', on);
+          if (on) prepare(); else { hover = null; picked = null; if (list) paint(); labelEl.classList.add('hidden'); }
+        },
+        // What goes along with a chat message: the part picked, or nothing (= the whole model).
+        selection() {
+          return picked && currentModelId ? { modelId: currentModelId, scope: picked.scope, id: picked.id } : null;
+        }
+      };
+    })();
 
     // System panel: hardware stats, model recommendations (real pulled-model
     // data + LLM-generated pros/cons vs the current default model), and a
@@ -2085,6 +2214,7 @@
             stream: true,
             ...(attachedImage ? { attachedImage: { base64: attachedImage.base64, mimeType: attachedImage.mimeType } } : {}),
             ...(currentModelId ? { openModelId: currentModelId } : {}),
+            ...(partPicker.selection() ? { pickedPart: partPicker.selection() } : {}),
             ...(currentDocumentId ? { currentDocumentId } : {})
           })
         });

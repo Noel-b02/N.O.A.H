@@ -22,6 +22,8 @@ import sys
 import numpy as np
 import trimesh
 
+import mesh_parts
+
 AXES = {"x": 0, "y": 1, "z": 2}
 REBUILD_RESOLUTION = 200   # voxels along the longest side when rebuilding a solid
 
@@ -68,13 +70,29 @@ def describe(mesh):
     return info
 
 
-def write_view(mesh, glb_path):
-    """The viewer copy: Z-up millimetres -> Y-up metres."""
+def write_plain_view(mesh, glb_path):
+    """One plain mesh, Z-up millimetres -> Y-up metres."""
     view = mesh.copy()
     view.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
     view.apply_scale(0.001)
-    os.makedirs(os.path.dirname(os.path.abspath(glb_path)), exist_ok=True)
     view.export(glb_path)
+
+
+def write_view(work_path, glb_path):
+    """The viewer copy of a saved work mesh, with one material per part (see mesh_parts.py) so the
+    page can light a part up on hover, and the list of parts beside it. Worked out from the file,
+    not the mesh in memory, so the part ids match what a later edit finds when it loads the same file.
+    If splitting into parts ever fails, the plain mesh is written instead: opening and editing a model
+    must not depend on it."""
+    os.makedirs(os.path.dirname(os.path.abspath(glb_path)), exist_ok=True)
+    mesh = trimesh.load(work_path)
+    parts_file = glb_path + ".parts.json"
+    try:
+        mesh_parts.write_parts_view(mesh, glb_path, parts_file)
+    except Exception:
+        if os.path.exists(parts_file):
+            os.remove(parts_file)
+        write_plain_view(mesh, glb_path)
 
 
 def _render_panel(mesh, az, el, size, samples=700000):
@@ -412,9 +430,18 @@ def op_split(mesh, p):
     return both, f"split into two halves, laid out side by side{note}"
 
 
+# What a picked part can be given: the same operations, run on that part alone (see mesh_parts.apply_part_op).
+PART_OPS = {"scale-axis": op_scale_axis, "scale-factor": op_scale_factor, "scale-largest": op_scale_largest, "scale-diameter": op_scale_diameter}
+
+
 def apply_op(mesh, name, p):
     note = None
-    if name == "scale-axis":
+    if name == "part-op":
+        try:
+            note = mesh_parts.apply_part_op(mesh, p, PART_OPS)
+        except mesh_parts.PartError as e:
+            raise ToolError(str(e))
+    elif name == "scale-axis":
         note = op_scale_axis(mesh, p)
     elif name == "scale-factor":
         note = op_scale_factor(mesh, p)
@@ -464,7 +491,7 @@ def main(argv):
         mesh, dropped = clean(mesh)
         # The file may have had faces that were not triangles, or loose vertices; this is the state we keep.
         save_work(mesh, work)
-        write_view(mesh, view)
+        write_view(work, view)
         info = describe(mesh)
         info["degenerate_removed"] = int(dropped)
         return {"ok": True, "info": info}
@@ -474,8 +501,7 @@ def main(argv):
         return {"ok": True, "info": describe(mesh)}
 
     if cmd == "view":
-        mesh = trimesh.load(argv[2])
-        write_view(mesh, argv[3])
+        write_view(argv[2], argv[3])
         return {"ok": True}
 
     if cmd == "picture":
@@ -489,7 +515,8 @@ def main(argv):
         mesh, note = apply_op(mesh, name, params)
         mesh, _ = clean(mesh)
         save_work(mesh, dst)
-        write_view(mesh, view)
+        if view != "-":                      # "-": the caller only wants the mesh, not a viewer copy
+            write_view(dst, view)
         return {"ok": True, "note": note, "info": describe(mesh)}
 
     if cmd == "export":

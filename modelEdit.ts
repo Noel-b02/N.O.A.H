@@ -103,6 +103,8 @@ export interface ModelCommand {
 }
 
 const REF = String.raw`(?:it|this|that|the\s+(?:model|part|mesh|thing|object|file|print))`;
+// Words people use for a part of a model they have clicked ("make this wall 10mm tall").
+const PART_WORDS = String.raw`(?:walls?|sections?|segments?|pieces?|parts?|holes?|bores?|bosses|boss|posts?|pillars?|rims?|lips?|flanges?|steps?|legs?|arms?|tabs?|ears?|rings?|tubes?|cylinders?|rods?|pipes?|bases?|handles?|ribs?|fins?|bars?|faces?|surfaces?|bits?|selection|diameter)`;
 const NUM = String.raw`(\d+(?:\.\d+)?)`;
 const UNIT = String.raw`(millimet(?:er|re)s?|mm|centimet(?:er|re)s?|cm|met(?:er|re)s?|m|inch(?:es)?|in|feet|ft)`;
 const MM_PER: Record<string, number> = { mm: 1, cm: 10, m: 1000, in: 25.4, ft: 304.8 };
@@ -412,6 +414,38 @@ export function isBodyTarget(target: string): boolean {
   return /\b(?:fingers?|thumbs?|hands?|wrists?|arms?|heads?|necks?|foot|feet|toes?|ankles?|waists?|legs?|hips?|ears?|nose|body|wearer|person|man|woman|men|women|kid|child|adult)(?:'s)?\b/i.test(target);
 }
 
+// ---------- a part picked in the viewer ----------
+
+// What the page sends along with a message when something is picked: one part of one model, or a
+// whole piece of it (a ring on a print plate). Nothing picked means the whole model, as always.
+export interface ModelSelection { modelId: string; scope: "part" | "piece"; id: number; }
+
+const POINTS_AT_PART = new RegExp(String.raw`\b(?:this|that|the)\s+(?:(?:selected|picked|highlighted|chosen|clicked)\s+)?${PART_WORDS}\b`, "i");
+
+// "make this wall 10mm tall" -> "make it 10mm tall": with a part picked, "this wall" is the pick.
+// null when the message doesn't point at a part. ("this diameter" is left to the diameter rule.)
+export function pointedAtPart(message: string): string | null {
+  if (!POINTS_AT_PART.test(message)) return null;
+  return message.replace(POINTS_AT_PART, m => /diameter$/i.test(m) ? "the diameter" : "it");
+}
+
+// Does the message point at "this wall" and the like, with nothing picked to mean it? Only "this"
+// and "that" count: they point at something, while "the hole" could be about anything.
+const POINTS_HERE = new RegExp(String.raw`\b(?:this|that)\s+(?:(?:selected|picked|highlighted|chosen|clicked)\s+)?${PART_WORDS}\b`, "i");
+export function pointsAtAPart(message: string): boolean {
+  return EDIT_WORDING.test(message) && POINTS_HERE.test(message);
+}
+
+// Edits that can be given to a picked part, by name. The rest work on the whole model only.
+const PART_EDITS = new Set(["scale-axis", "scale-factor", "scale-largest", "scale-diameter", "delete-part"]);
+
+export function opsForSelection(ops: ToolOp[], sel: ModelSelection): { ops: ToolOp[] } | { problem: string } {
+  if (ops.some(o => !PART_EDITS.has(o.name))) {
+    return { problem: "That one works on the whole model, not a single picked part. Double-click the model to pick all of it, then say it again." };
+  }
+  return { ops: ops.map(o => ({ name: "part-op", params: { scope: sel.scope, part: sel.id, inner: o.name, ...o.params }, say: o.say })) };
+}
+
 // ---------- answering "which half should I keep?" ----------
 
 // The question is asked when someone says "cut it in half". The natural answer is just "bottom half"
@@ -551,6 +585,12 @@ export function parseModelCommand(message: string): ModelCommand | null {
       kind: "ask", ops: [], copy: null, unclear: [],
       question: 'Which half should I keep? Say "keep the top half" (or bottom, left, right, front or back), or say "split it in half" to get both halves laid out side by side. I haven\'t changed anything yet.',
     };
+  }
+
+  // "delete this", "remove this wall", "get rid of the selected part": only means something with a part
+  // picked (the server asks for a pick otherwise), and never "delete it", which could mean the whole model.
+  if (new RegExp(String.raw`^(?:(?:ok(?:ay)?|now|please|can you|could you|just)\s+)*(?:delete|remove|erase|get\s+rid\s+of)\s+(?:this|that|the\s+(?:selected|picked|highlighted|chosen)|the\s+selection)(?:\s+${PART_WORDS})?(?:\s+(?:please|now))?\s*[.!?]?$`).test(cleaned)) {
+    return { kind: "edit", ops: [{ name: "delete-part", params: {}, say: "removed it" }], copy, unclear: [] };
   }
 
   const ops: ToolOp[] = [];
