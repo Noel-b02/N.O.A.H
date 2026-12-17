@@ -162,7 +162,7 @@
   <main class="flex-1 flex overflow-hidden relative">
     
     <!-- Cybernetic Chat Panel (Left Frame) -->
-    <section class="flex-1 flex flex-col relative z-10">
+    <section class="flex-1 min-w-0 flex flex-col relative z-10">
       <!-- Slanted bottom accent corner -->
       <div class="absolute bottom-0 left-0 w-4 h-4 border-b-2 border-l-2 border-cyan-500/20"></div>
 
@@ -228,7 +228,7 @@
             <button type="button" id="document-attach-remove" class="text-rose-400 hover:text-rose-300 px-2" title="Remove attached document">✕</button>
           </div>
 
-          <div id="chat-drop-zone" class="relative flex items-center bg-slate-950/90 border border-cyan-500/20 rounded p-2 transition-colors duration-150">
+          <div id="chat-drop-zone" class="relative flex flex-wrap items-center gap-y-2 bg-slate-950/90 border border-cyan-500/20 rounded p-2 transition-colors duration-150">
             <!-- Bracket element inside input -->
             <span class="text-cyan-500 font-mono px-2 text-sm select-none">&gt;</span>
             <input type="file" id="image-attach-input" accept="image/*" class="hidden" />
@@ -262,7 +262,7 @@
               type="text"
               id="user-input"
               placeholder="Inject neural instruction directive..."
-              class="flex-1 bg-transparent px-2 py-3 text-sm focus:outline-none placeholder-slate-700 text-cyan-100 tracking-wider font-mono"
+              class="flex-1 min-w-[9rem] bg-transparent px-2 py-3 text-sm focus:outline-none placeholder-slate-700 text-cyan-100 tracking-wider font-mono"
               required
               autocomplete="off"
             />
