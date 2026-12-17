@@ -73,6 +73,20 @@
       border: 1px solid rgba(0, 240, 255, 0.08);
       box-shadow: inset 0 0 15px rgba(0, 240, 255, 0.02);
     }
+    /* Drag handle on the left edge of the right-hand panels (model viewer, settings...) */
+    .panel-resize-handle {
+      position: absolute; left: -3px; top: 0; bottom: 0; width: 7px;
+      cursor: col-resize; z-index: 40; touch-action: none;
+    }
+    .panel-resize-handle::after {
+      content: ''; position: absolute; left: 3px; top: 0; bottom: 0; width: 1px;
+      background: transparent; transition: background 0.15s, box-shadow 0.15s;
+    }
+    .panel-resize-handle:hover::after, .panel-resize-handle.dragging::after {
+      background: rgba(0, 240, 255, 0.7); box-shadow: 0 0 8px rgba(0, 240, 255, 0.5);
+    }
+    body.panel-resizing { cursor: col-resize; user-select: none; }
+    body.panel-resizing model-viewer, body.panel-resizing iframe { pointer-events: none; }
   </style>
 </head>
 <body class="text-slate-200 h-screen flex flex-col overflow-hidden relative">
@@ -3085,6 +3099,64 @@
 
       // A scan still running after a page reload picks up where it was.
       fetch('/api/vision/live/status').then(r => r.json()).then(s => { if (s.active) openFaceScan(); }).catch(() => {});
+    })();
+
+    // --- Resizable right-hand panels ---
+    // Drag a panel's left edge to widen or narrow it; double-click the edge to go
+    // back to the default. One width is shared by every panel and remembered.
+    (function setUpPanelResize() {
+      const PANEL_IDS = ['diff-panel', 'model-viewer-panel', 'models-panel', 'agent-panel', 'settings-panel'];
+      const KEY = 'noah-side-panel-width';
+      const MIN_WIDTH = 340;
+      const MIN_CHAT = 320; // always leave the chat this much room
+      const panels = PANEL_IDS.map(id => document.getElementById(id)).filter(Boolean);
+
+      const clamp = (w) => Math.max(MIN_WIDTH, Math.min(w, window.innerWidth - MIN_CHAT));
+      function applyWidth(w) {
+        panels.forEach(p => {
+          if (w === null) { p.style.width = ''; p.style.flexShrink = ''; }
+          else { p.style.width = clamp(w) + 'px'; p.style.flexShrink = '0'; }
+        });
+      }
+
+      let saved = parseInt(localStorage.getItem(KEY) || '', 10);
+      if (Number.isFinite(saved)) applyWidth(saved); else saved = null;
+      // A smaller window than when it was saved shouldn't leave the chat squeezed out.
+      window.addEventListener('resize', () => { if (saved !== null) applyWidth(saved); });
+
+      panels.forEach(panel => {
+        const handle = document.createElement('div');
+        handle.className = 'panel-resize-handle';
+        handle.title = 'Drag to resize (double-click to reset)';
+        panel.appendChild(handle);
+
+        handle.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          handle.setPointerCapture(e.pointerId);
+          handle.classList.add('dragging');
+          document.body.classList.add('panel-resizing');
+        });
+        handle.addEventListener('pointermove', (e) => {
+          if (!handle.hasPointerCapture(e.pointerId)) return;
+          // The panel sits against the right edge, so its width is the distance from there.
+          saved = clamp(Math.round(panel.parentElement.getBoundingClientRect().right - e.clientX));
+          applyWidth(saved);
+        });
+        const stop = (e) => {
+          if (!handle.hasPointerCapture(e.pointerId)) return;
+          handle.releasePointerCapture(e.pointerId);
+          handle.classList.remove('dragging');
+          document.body.classList.remove('panel-resizing');
+          if (saved !== null) localStorage.setItem(KEY, String(saved));
+        };
+        handle.addEventListener('pointerup', stop);
+        handle.addEventListener('pointercancel', stop);
+        handle.addEventListener('dblclick', () => {
+          saved = null;
+          localStorage.removeItem(KEY);
+          applyWidth(null);
+        });
+      });
     })();
   </script>
 </body>
