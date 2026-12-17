@@ -1,0 +1,100 @@
+// Checks how messages about a model are read. No Noah, Ollama or Python needed:
+//   npx tsx scripts/modelcheck.ts
+import { parseModelCommand, nextCopyName, safeModelName } from "../modelEdit";
+
+let failed = 0;
+function expect(message: string, want: string | null, copy?: boolean | null) {
+  const c = parseModelCommand(message);
+  const got = c === null ? null : c.kind === "edit"
+    ? c.ops.map(o => `${o.name}:${Object.entries(o.params).map(([k, v]) => `${k}=${typeof v === "number" ? Number(v.toFixed(3)) : v}`).join(",")}`).join(" + ") + (c.unclear.length ? ` !unclear[${c.unclear.join("|")}]` : "")
+    : c.kind + (c.format ? `:${c.format}` : "");
+  const copyGot = c?.copy;
+  const ok = got === want && (copy === undefined || copyGot === copy);
+  if (!ok) { failed++; console.log(`FAIL  "${message}"\n   want: ${want}${copy !== undefined ? ` copy=${copy}` : ""}\n   got:  ${got} copy=${copyGot}`); }
+}
+
+// Size along one direction
+expect("make it 10mm taller", "scale-axis:axis=z,mode=add,value=10");
+expect("Make it 2cm shorter", "scale-axis:axis=z,mode=add,value=-20");
+expect("make the model 20% wider", "scale-axis:axis=x,mode=percent,value=20");
+expect("make it 5 mm deeper", "scale-axis:axis=y,mode=add,value=5");
+expect("make it 3 inches longer", "scale-axis:axis=long,mode=add,value=76.2");
+expect("make the width 60mm", "scale-axis:axis=x,mode=set,value=60");
+expect("set the height to 2cm", "scale-axis:axis=z,mode=set,value=20");
+expect("scale the length of it to 120", "scale-axis:axis=long,mode=set,value=120");
+expect("make it 60mm wide", "scale-axis:axis=x,mode=set,value=60");
+expect("make it half as tall", "scale-axis:axis=z,mode=percent,value=-50");
+expect("make it twice as wide", "scale-axis:axis=x,mode=percent,value=100");
+expect("make it 10mm taller and 5mm wider", "scale-axis:axis=z,mode=add,value=10 + scale-axis:axis=x,mode=add,value=5");
+// Whole-model size
+expect("make it 5cm", "scale-largest:mm=50");
+expect("scale it to 80mm", "scale-largest:mm=80");
+expect("make it twice as big", "scale-factor:factor=2");
+expect("make it 1.5x bigger", "scale-factor:factor=1.5");
+expect("make it a bit smaller", "scale-factor:factor=0.8");
+expect("shrink it by 20%", "scale-factor:factor=0.8");
+// Cutting
+expect("cut it in half", "split:axis=z,fraction=0.5");
+expect("split the model in half vertically", "split:axis=x,fraction=0.5");
+expect("remove the top 10mm", "cut:axis=z,keep=below,distance=10,from=max");
+expect("cut off the bottom half", "cut:axis=z,keep=above,fraction=0.5");
+expect("remove the top third", "cut:axis=z,keep=below,fraction=0.667");
+expect("keep the bottom 20mm", "cut:axis=z,keep=below,distance=20,from=min");
+expect("keep the top half", "cut:axis=z,keep=above,fraction=0.5");
+expect("chop off the left 15mm", "cut:axis=x,keep=above,distance=15,from=min");
+expect("remove the back 1 cm", "cut:axis=y,keep=below,distance=10,from=max");
+expect("flatten the bottom", "flatten-bottom:");
+// Placement and orientation
+expect("put it on the bed", "bed:");
+expect("centre it", "bed:");
+expect("flip it upside down", "rotate:axis=x,degrees=180");
+expect("rotate it 90 degrees on x", "rotate:axis=x,degrees=90");
+expect("turn it 45 degrees left", "rotate:axis=z,degrees=45");
+expect("rotate it 30 degrees right", "rotate:axis=z,degrees=-30");
+expect("mirror it", "mirror:axis=x");
+expect("mirror it front to back", "mirror:axis=y");
+// Fixing
+expect("repair it", "repair:");
+expect("fill the holes", "repair:");
+expect("make it watertight", "repair:");
+expect("rebuild it as a solid", "rebuild:");
+expect("simplify it", "simplify:percent=50");
+expect("simplify the model by 70%", "simplify:percent=30");
+expect("reduce the polygon count to 25%", "simplify:percent=25");
+// Several things, and the copy/edit-directly wording
+expect("make it 10mm taller, then cut it in half", "scale-axis:axis=z,mode=add,value=10 + split:axis=z,fraction=0.5");
+expect("make it 10mm taller as a copy", "scale-axis:axis=z,mode=add,value=10", true);
+expect("remove the top half but keep the original", "cut:axis=z,keep=below,fraction=0.5", true);
+expect("just edit it directly and make it 5cm", "scale-largest:mm=50", false);
+expect("please make it 10mm taller", "scale-axis:axis=z,mode=add,value=10");
+// Other kinds of request
+expect("how big is it?", "info");
+expect("what are its dimensions", "info");
+expect("is it watertight?", "info");
+expect("undo", "undo");
+expect("undo that", "undo");
+expect("send it to fusion", "fusion");
+expect("put it into Fusion 360", "fusion");
+expect("download it as stl", "download:stl");
+expect("export the model as obj", "download:obj");
+// Things that are not about the model
+expect("how big is the moon", null);
+expect("what's the weather like", null);
+expect("make it shorter", null);
+expect("can you tell me a joke", null);
+expect("make it 5 minutes shorter", null);
+expect("remove the top of the page", null);
+expect("tell me about your day", null);
+
+// Names
+const n1 = safeModelName("C:\\Users\\x\\Downloads\\Cool Benchy (v2).STL");
+if (!n1 || n1.base !== "Cool Benchy (v2)" || n1.ext !== ".stl") { failed++; console.log("FAIL name 1", n1); }
+if (safeModelName("..\\..\\evil.exe") !== null) { failed++; console.log("FAIL name 2"); }
+const n3 = safeModelName("../../x/y.obj");
+if (!n3 || n3.base !== "y") { failed++; console.log("FAIL name 3", n3); }
+for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy (edited 2)"], ["Benchy (edited 2)", "Benchy (edited 3)"]]) {
+  if (nextCopyName(a) !== b) { failed++; console.log("FAIL copy name", a, nextCopyName(a)); }
+}
+
+console.log(failed === 0 ? "all model wording checks passed" : `${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);
