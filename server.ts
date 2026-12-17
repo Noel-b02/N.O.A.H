@@ -16,7 +16,7 @@ import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
-import { runModelTool, parseModelCommand, describeModel, sizeText, safeModelName, nextCopyName, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
+import { runModelTool, parseModelCommand, describeModel, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
 
 dotenv.config();
 
@@ -3486,6 +3486,39 @@ function cannotEditReply(entry: GeneratedModelEntry, topic: "fit" | "other" = "o
   return `I can't do that to "${entry.subject}" yet: I can't reshape a model into something else or add features like holes, text or rounded edges. ${can}`;
 }
 
+// Looks up how big something is ("rtx 3060ti x trio"): a web search, the small model
+// reads the results, and the answer only counts if its numbers really are in them
+// (checkSizeAnswer). null when the search is down or nothing clear turns up.
+async function lookUpObjectSize(target: string): Promise<ObjectSize | null> {
+  try {
+    const results = await webSearch(`${target} dimensions length width height mm`);
+    if (results.length === 0) return null;
+    const raw = await callOllamaModel(sizePrompt(target, results), 150, CHAT_MODEL, 30000, 0);
+    const size = checkSizeAnswer(raw, results);
+    console.log(`[model] Size lookup for "${target}": ${size ? `${size.product} ${size.dimsMm.join(" x ")} mm (${size.source})` : "nothing clear found"}`);
+    return size;
+  } catch (err: any) {
+    console.error("Size lookup failed:", err.message);
+    return null;
+  }
+}
+
+// "Make this fit <thing>": find the thing's size and put it next to the model's, then
+// ask which side should match. Which way round a part has to go can't be worked out
+// from the sizes alone, so the resize itself stays the user's call.
+async function fitReply(entry: GeneratedModelEntry, target: string): Promise<string> {
+  const found = await lookUpObjectSize(target);
+  if (!found) {
+    return `I looked for the size of "${target}" online but couldn't find it stated clearly. ${cannotEditReply(entry, "fit")}`;
+  }
+  const given = found.dimsMm.filter(v => v > 0);
+  const longest = Math.max(...given);
+  const room = Math.ceil(longest + 7);
+  const model = entry.info ? sizeText(entry.info) : "an unknown size";
+  const from = found.source ? `, going by ${found.source}` : "";
+  return `${found.product} is about ${given.join(" × ")} mm (length × width × height)${from}. "${entry.subject}" is ${model}. I can't tell which way round it has to go, so I haven't changed anything: tell me which side should match. For example "make it ${room}mm long" would give its longest side the card's ${longest} mm plus a little room, or "make the width ${room}mm" to set the width instead. I can't check the clearances inside the shape myself, so double-check it against the card.`;
+}
+
 // Everything said about a model the user has open in the viewer. Returns null
 // when the message isn't about it, so normal chat carries on.
 async function handleModelTurn(message: string, openModelId?: string | null): Promise<ModelTurnReply | null> {
@@ -3519,7 +3552,10 @@ async function handleModelTurn(message: string, openModelId?: string | null): Pr
   const command = parseModelCommand(text);
   if (!command) return null;
   if (command.kind === "ask") return { response: command.question ?? "Could you say a bit more about what to change?" };
-  if (command.kind === "cannot") return { response: cannotEditReply(entry, command.topic) };
+  if (command.kind === "cannot") {
+    if (command.topic === "fit" && command.target) return { response: await fitReply(entry, command.target) };
+    return { response: cannotEditReply(entry, command.topic) };
+  }
   const problem = modelToolProblem();
   if (problem) return { response: problem };
 

@@ -99,6 +99,7 @@ export interface ModelCommand {
   format?: string;      // for "download"
   question?: string;    // for "ask": what to ask back (nothing has been changed)
   topic?: "fit" | "other"; // for "cannot": what kind of thing was asked for
+  target?: string;      // for "cannot"/"fit": the thing it should fit, as named ("rtx 3060ti x trio")
 }
 
 const REF = String.raw`(?:it|this|that|the\s+(?:model|part|mesh|thing|object|file|print))`;
@@ -296,13 +297,68 @@ function clausesOf(m: string): string[] {
   return m.split(/\s*(?:,\s*and\s+then|,\s*then|\band\s+then\b|\bthen\b|[,;]|\band\b|\balso\b|\bafter\s+that\b)\s*/).map(s => s.trim()).filter(Boolean);
 }
 
+// "make this fit an rtx 3060ti x trio" -> "rtx 3060ti x trio". Only a named thing
+// is worth looking up: "my graphics card" or "the box" isn't, so those give nothing.
+export function fitTargetOf(message: string): string | undefined {
+  const m = message.toLowerCase().replace(/\s+/g, " ").trim().match(/\bfit\s+(?:(?:in|into|on|onto|over|around|inside|within|with)\s+)?(?:(?:an?|the|this|that)\s+)?(.+?)\s*(?:,?\s*please)?[?.!]*$/);
+  const target = m?.[1]?.trim();
+  if (!target || target.length > 80 || /^(?:my|your|our|its|his|her|their)\b/.test(target)) return undefined;
+  if (!/\d/.test(target) && target.split(" ").length < 2) return undefined;
+  return target;
+}
+
+// ---------- looking up the size of the thing it has to fit ----------
+
+export interface SearchSnippet { title: string; description: string; url: string; }
+export interface ObjectSize { product: string; dimsMm: [number, number, number]; source: string; }
+
+export function sizePrompt(target: string, results: SearchSnippet[]): string {
+  const listed = results.map((r, i) => `${i + 1}. ${r.title} - ${r.description} (${r.url})`).join("\n");
+  return `You are reading web search results to find the physical size of: "${target}".
+
+${listed}
+
+Reply with ONLY JSON like {"found": true, "product": "full product name", "values": [length, width, height], "unit": "mm"}.
+"values" must be the three numbers exactly as written in the results, with 0 for any that are missing; "unit" is mm, cm or in.
+Use only sizes the results state for this exact product. If they don't, reply {"found": false}.`;
+}
+
+const TO_MM: Record<string, number> = { mm: 1, cm: 10, in: 25.4 };
+
+// The small model can invent numbers, so an answer only counts when every number
+// it gives literally appears in the search results it was shown.
+export function checkSizeAnswer(raw: string, results: SearchSnippet[]): ObjectSize | null {
+  const json = raw.match(/\{[\s\S]*\}/);
+  if (!json) return null;
+  let a: any;
+  try { a = JSON.parse(json[0]); } catch { return null; }
+  if (!a || a.found !== true || !Array.isArray(a.values) || a.values.length !== 3) return null;
+  const unit = String(a.unit ?? "").toLowerCase();
+  if (!(unit in TO_MM)) return null;
+  const values = a.values.map(Number);
+  if (values.some((v: number) => !Number.isFinite(v) || v < 0)) return null;
+  const given = values.filter((v: number) => v > 0);
+  if (given.length < 2) return null;
+  const text = results.map(r => `${r.title} ${r.description}`).join(" ").replace(/,(?=\d{3}\b)/g, "");
+  const appears = (v: number) => new RegExp(String.raw`(?<![\d.])${String(v).replace(".", "\\.")}(?![\d])`).test(text);
+  if (!given.every(appears)) return null;
+  const mm = values.map((v: number) => Math.round(v * TO_MM[unit] * 10) / 10);
+  if (mm.some((v: number) => v !== 0 && (v < 5 || v > 2000))) return null;
+  const product = String(a.product ?? "").trim().slice(0, 100);
+  if (!product) return null;
+  const hit = results.find(r => r.url) ;
+  let source = "";
+  try { source = hit ? new URL(hit.url).hostname.replace(/^www\./, "") : ""; } catch { /* no usable url */ }
+  return { product, dimsMm: [mm[0], mm[1], mm[2]], source };
+}
+
 // Things people ask of a model that these tools can't do: reshaping it into
 // something else, making it fit a named object, adding holes or text, rounding
 // edges. Only checked once nothing above understood the message, and only on
 // wording that is clearly about the model, so ordinary chat is left alone.
 function asksForSomethingBeyondEditing(m: string): ModelCommand | null {
-  const cannot = (topic: "fit" | "other"): ModelCommand => ({ kind: "cannot", ops: [], copy: null, unclear: [], topic });
-  if (new RegExp(String.raw`\b(?:make|get|have|let)\s+${REF}\s+(?:to\s+)?fit\b|\b(?:adapt|adjust)\s+${REF}\s+(?:to|so\s+(?:it|that))\s+(?:fit|work)`).test(m)) return cannot("fit");
+  const cannot = (topic: "fit" | "other", target?: string): ModelCommand => ({ kind: "cannot", ops: [], copy: null, unclear: [], topic, ...(target ? { target } : {}) });
+  if (new RegExp(String.raw`\b(?:make|get|have|let)\s+${REF}\s+(?:to\s+)?fit\b|\b(?:adapt|adjust)\s+${REF}\s+(?:to|so\s+(?:it|that))\s+(?:fit|work)`).test(m)) return cannot("fit", fitTargetOf(m));
   if (
     new RegExp(String.raw`\b(?:turn|convert|change|reshape|redesign|morph|transform|rework|remodel)\s+${REF}\s+into\b`).test(m) ||
     /\b(?:edit|modify|change|adapt|alter|rework|redo)\s+(?:this|the)\s+(?:file|model|part|mesh|stl)\s+(?:so|to|into)\b/.test(m) ||

@@ -1,6 +1,7 @@
 // Checks how messages about a model are read. No Noah, Ollama or Python needed:
 //   npx tsx scripts/modelcheck.ts
-import { parseModelCommand, nextCopyName, safeModelName } from "../modelEdit";
+import {
+  fitTargetOf, checkSizeAnswer, parseModelCommand, nextCopyName, safeModelName } from "../modelEdit";
 
 let failed = 0;
 function expect(message: string, want: string | null, copy?: boolean | null) {
@@ -116,5 +117,37 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
   if (nextCopyName(a) !== b) { failed++; console.log("FAIL copy name", a, nextCopyName(a)); }
 }
 
+// ---------- fit target + size lookup ----------
+{
+  const eq = (label: string, got: unknown, want: unknown) => {
+    if (JSON.stringify(got) !== JSON.stringify(want)) { console.log("FAIL ", label, "\n   want:", JSON.stringify(want), "\n   got: ", JSON.stringify(got)); failed++; }
+  };
+  eq("target: named card", fitTargetOf("make this fit an rtx 3060ti x trio"), "rtx 3060ti x trio");
+  eq("target: with 'in'", fitTargetOf("make it fit in a raspberry pi 5"), "raspberry pi 5");
+  eq("target: trailing please", fitTargetOf("make this fit an msi rtx 3060 ti gaming x trio please"), "msi rtx 3060 ti gaming x trio");
+  eq("target: my card (not lookable)", fitTargetOf("make this fit my graphics card"), undefined);
+  eq("target: too vague", fitTargetOf("make it fit the box"), undefined);
+  eq("target: parsed through the command", parseModelCommand("make this fit an rtx 3060ti x trio")?.target, "rtx 3060ti x trio");
+
+  const results = [
+    { title: "MSI GeForce RTX 3060 Ti GAMING X TRIO", description: "Dimensions 323 x 140 x 56 mm. Weight 1,200 g.", url: "https://www.techpowerup.com/gpu-specs/x" },
+    { title: "Other", description: "Unrelated page", url: "https://example.com/y" },
+  ];
+  const good = checkSizeAnswer('{"found": true, "product": "MSI GeForce RTX 3060 Ti GAMING X TRIO", "values": [323, 140, 56], "unit": "mm"}', results);
+  eq("size: accepted", good?.dimsMm, [323, 140, 56]);
+  eq("size: source", good?.source, "techpowerup.com");
+  eq("size: surrounding prose and fences are fine", checkSizeAnswer('```json\n{"found": true, "product": "P", "values": [323, 140, 56], "unit": "mm"}\n```', results)?.dimsMm, [323, 140, 56]);
+  eq("size: invented numbers rejected", checkSizeAnswer('{"found": true, "product": "P", "values": [330, 140, 56], "unit": "mm"}', results), null);
+  eq("size: not found", checkSizeAnswer('{"found": false}', results), null);
+  eq("size: junk", checkSizeAnswer("I think it is big", results), null);
+  eq("size: bad unit", checkSizeAnswer('{"found": true, "product": "P", "values": [323, 140, 56], "unit": "furlongs"}', results), null);
+  eq("size: only one number", checkSizeAnswer('{"found": true, "product": "P", "values": [323, 0, 0], "unit": "mm"}', results), null);
+  eq("size: absurd (cm read as mm)", checkSizeAnswer('{"found": true, "product": "P", "values": [323, 140, 56], "unit": "in"}', results), null);
+  const cm = [{ title: "Card", description: "Size: 32.3 x 14 x 5.6 cm", url: "https://shop.example/z" }];
+  eq("size: cm converted", checkSizeAnswer('{"found": true, "product": "Card", "values": [32.3, 14, 5.6], "unit": "cm"}', cm)?.dimsMm, [323, 140, 56]);
+}
+
+
 console.log(failed === 0 ? "all model wording checks passed" : `${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
+
