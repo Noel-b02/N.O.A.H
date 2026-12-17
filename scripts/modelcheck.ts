@@ -34,7 +34,12 @@ expect("make it 1.5x bigger", "scale-factor:factor=1.5");
 expect("make it a bit smaller", "scale-factor:factor=0.8");
 expect("shrink it by 20%", "scale-factor:factor=0.8");
 // Cutting
-expect("cut it in half", "split:axis=z,fraction=0.5");
+expect("split it in half", "split:axis=z,fraction=0.5");
+expect("cut it in half", "ask");
+expect("cut it in two", "ask");
+expect("slice the model in half", "ask");
+expect("cut it in half and lay the halves flat", "split:axis=z,fraction=0.5");
+expect("keep the top half", "cut:axis=z,keep=above,fraction=0.5");
 expect("split the model in half vertically", "split:axis=x,fraction=0.5");
 expect("remove the top 10mm", "cut:axis=z,keep=below,distance=10,from=max");
 expect("cut off the bottom half", "cut:axis=z,keep=above,fraction=0.5");
@@ -62,7 +67,7 @@ expect("simplify it", "simplify:percent=50");
 expect("simplify the model by 70%", "simplify:percent=30");
 expect("reduce the polygon count to 25%", "simplify:percent=25");
 // Several things, and the copy/edit-directly wording
-expect("make it 10mm taller, then cut it in half", "scale-axis:axis=z,mode=add,value=10 + split:axis=z,fraction=0.5");
+expect("make it 10mm taller, then split it in half", "scale-axis:axis=z,mode=add,value=10 + split:axis=z,fraction=0.5");
 expect("make it 10mm taller as a copy", "scale-axis:axis=z,mode=add,value=10", true);
 expect("remove the top half but keep the original", "cut:axis=z,keep=below,fraction=0.5", true);
 expect("just edit it directly and make it 5cm", "scale-largest:mm=50", false);
@@ -76,6 +81,12 @@ expect("undo that", "undo");
 expect("send it to fusion", "fusion");
 expect("put it into Fusion 360", "fusion");
 expect("download it as stl", "download:stl");
+// Things the tools can't do get an honest answer instead of a guess
+for (const w of ["make this fit an MSI RTX 3060 Ti X Trio", "can you make it fit my graphics card",
+  "turn it into a vase", "convert this into a phone stand", "edit this file so it has a hole in the middle", "drill a hole in it",
+  "add a hole in the middle", "hollow it out", "round the corners", "round off the edges", "make the walls thicker", "engrave my name on it"]) expect(w, "cannot");
+// ...while ordinary chat with a model open is left alone
+for (const w of ["turn it off", "what's the weather", "make me a coffee", "add milk to my shopping list", "change it to dark mode", "remind me to buy a hole punch"]) expect(w, null);
 // Printing
 for (const w of ["print it", "print this", "Print the model", "slice it", "slice this for the printer", "please print it now",
   "can you print this?", "let's print it", "I want to print it", "send it to the printer", "send this to my printer",

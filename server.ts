@@ -3532,6 +3532,18 @@ async function runEditTurn(entry: GeneratedModelEntry, ops: ToolOp[], mode: "inp
   return { response: result.text + missed, ...showModel(result.entry) };
 }
 
+// What to say when someone asks a model they brought in for something the editing
+// tools can't do (reshaping it, fitting it to a named object, holes, text...).
+// Plain about the limit, and points at what does work, rather than guessing or
+// offering to generate a different model.
+function cannotEditReply(entry: GeneratedModelEntry, topic: "fit" | "other" = "other"): string {
+  const can = 'I can resize it to exact sizes (for example "make it 330mm long" or "make it 10mm taller"), cut off or keep a side, split it in half, flatten the bottom, flip, rotate or mirror it, simplify or repair it, and then print it or send it to Fusion 360.';
+  if (topic === "fit") {
+    return `I can't work out a fit on my own, because I don't know the size of what "${entry.subject}" has to fit. Tell me the size you need, like "make it 330mm long" or "make the width 140mm", and I'll resize it to match. ${can}`;
+  }
+  return `I can't do that to "${entry.subject}" yet: I can't reshape a model into something else or add features like holes, text or rounded edges. ${can}`;
+}
+
 // Everything said about a model the user has open in the viewer. Returns null
 // when the message isn't about it, so normal chat carries on.
 async function handleModelTurn(message: string, openModelId?: string | null): Promise<ModelTurnReply | null> {
@@ -3564,6 +3576,8 @@ async function handleModelTurn(message: string, openModelId?: string | null): Pr
 
   const command = parseModelCommand(text);
   if (!command) return null;
+  if (command.kind === "ask") return { response: command.question ?? "Could you say a bit more about what to change?" };
+  if (command.kind === "cannot") return { response: cannotEditReply(entry, command.topic) };
   const problem = modelToolProblem();
   if (problem) return { response: problem };
 
@@ -6662,6 +6676,11 @@ Now generate code for this request: "${message}"`;
 
       if (!target) {
         editReplyText = "There's no generated model to edit yet — generate one first, or open one from the viewer.";
+      } else if (target.editable) {
+        // A model brought in by the user is edited through handleModelTurn, on its
+        // real mesh. This flow only changes the preview file, so letting it run here
+        // would leave the preview and the real mesh disagreeing.
+        editReplyText = cannotEditReply(target);
       } else {
         const sourcePath = path.join(MODELS_DIR, target.filename);
         fs.mkdirSync(IMAGE23D_TMP_DIR, { recursive: true });

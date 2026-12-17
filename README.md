@@ -60,7 +60,7 @@ to a third-party API by default.
   `PRINTER_SETUP.md`.
 - **Editing your own 3D models**: drop an STL, OBJ, GLB or PLY file onto the
   chat (or use the 🧊 button) and tell Noah what to change — "make it 10mm
-  taller", "cut it in half", "remove the top 5mm", "repair it". Noah works on
+  taller", "split it in half", "remove the top 5mm", "repair it". Noah works on
   his own copy, so the file you picked is never touched. The first time you
   edit a model he asks whether to edit it directly or keep it and save an
   edited copy, and remembers the answer for that model. "Undo" takes back the
