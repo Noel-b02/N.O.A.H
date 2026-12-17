@@ -407,6 +407,24 @@ export function isBodyTarget(target: string): boolean {
   return /\b(?:fingers?|thumbs?|hands?|wrists?|arms?|heads?|necks?|foot|feet|toes?|ankles?|waists?|legs?|hips?|ears?|nose|body|wearer|person|man|woman|men|women|kid|child|adult)(?:'s)?\b/i.test(target);
 }
 
+// ---------- the chat model offering edits the tool never makes ----------
+
+// The general chat model can't edit a model: the edit tool answers by itself when a change is
+// worded plainly, and it didn't. But with a model open the chat model has said "Want me to do
+// that now?", and a "yes" then does nothing. A reply whose last sentence offers an edit has that
+// sentence swapped for how to ask. null when the reply doesn't end in such an offer.
+const OFFER_OPENING = /^(?:and\s+|so\s+)?(?:want|would you like|shall i|should i|do you want|do you need|ready for me)\b/i;
+const OFFERED_EDIT = /\b(?:do that|do it|go ahead|proceed|apply (?:it|that|this)|resize|scale|shrink|enlarge|cut|trim|split|adjust|edit|repair|flatten|rotate|flip|mirror|stretch|widen|increase|decrease)\b/i;
+const OFFERED_SOMETHING_ELSE = /\b(?:new|generate|picture|image|3d model of|search|look\s+up|remember|print|slice)\b/i;
+
+export function replaceEditOffer(reply: string): string | null {
+  const parts = reply.trim().split(/(?<=[.!?])\s+/);
+  const last = parts[parts.length - 1] ?? "";
+  if (!/\?\s*$/.test(last) || !OFFER_OPENING.test(last) || !OFFERED_EDIT.test(last) || OFFERED_SOMETHING_ELSE.test(last)) return null;
+  parts[parts.length - 1] = 'Say exactly what to change, like "make it 10% bigger" or "make it 330mm long", and I\'ll do it.';
+  return parts.join(" ");
+}
+
 // ---------- looking up the size of the thing it has to fit ----------
 
 export interface SearchSnippet { title: string; description: string; url: string; }

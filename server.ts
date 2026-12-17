@@ -16,7 +16,7 @@ import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
-import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
+import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, replaceEditOffer, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
 
 dotenv.config();
 
@@ -3547,6 +3547,16 @@ function cannotEditReply(entry: GeneratedModelEntry, topic: "fit" | "other" = "o
   return `I can't do that to "${entry.subject}" yet: I can't reshape a model into something else or add features like holes, text or rounded edges. ${can}`;
 }
 
+// What the general chat model is told when the user has a model of their own open in the viewer.
+// Without it that model guessed: "no 3D model is loaded", or "Want me to do that now?" about an
+// edit that only the edit tool can make.
+function openModelRule(entry: GeneratedModelEntry | null): string {
+  if (!entry) return "";
+  const what = entry.looksLike ? ` (it looks like ${entry.looksLike})` : "";
+  const size = entry.info ? `, ${sizeText(entry.info)}` : "";
+  return `The user has the 3D model "${entry.subject}"${what}${size} open in the viewer, so one is loaded. You cannot change it yourself: a separate tool does that and replies by itself when the user words a change plainly ("make it 10mm taller", "make it 10% bigger", "split it in half", "keep the top half", "repair it") — it did not run for this message. So never say you will resize, cut, scale or edit it, and never ask "want me to do that now?"; if they want a change, tell them to word it like those examples, and don't make up other wordings. It can only resize the whole model, cut, split, flip, rotate, repair, simplify, print or send it to Fusion: not reshape it, change an opening, or add holes, text or colours. \n\n`;
+}
+
 // Looks at a picture of the model and says what it is ("a ring"). Remembered on the model, so the
 // 9B vision model only loads once per model. Not remembered when it fails, so a later turn can retry.
 async function lookAtModel(entry: GeneratedModelEntry): Promise<string> {
@@ -6127,6 +6137,7 @@ app.post('/api/chat', async (req, res) => {
     // starting the mesh generation now" when nothing had started.
     `You can recognise people by their voice, and by their face while the camera is on: "learn my voice" makes you listen for about 20 seconds and learn it, and while the camera sees one person you keep learning their voice as they talk to you. So never say you can't recognise voices. You never say whose voices or faces you have learned except to the owner. It is a soft guard, not a lock: a recording or a photo could fool it. Learning their voice while the camera sees them stops only when the camera is off; there is no other switch or command for it, so never invent one.\n\n` +
 
+    openModelRule(openEditableModel(openModelId)) +
     (has3DModel() ? "" : `You cannot make 3D models of real subjects: that part isn't installed, because the licence of the 3D model software doesn't allow it to be shipped with you (it has nothing to do with what is being modelled). Never offer to, whatever follows. `) +
     `You can generate pictures and make 3D models, but only through your own tools, which start by themselves when the user asks plainly ("generate a picture of X", "make a 3D model of X") — they didn't start for this message, and nothing you write here can start them. So never say you are making, generating or starting one. If the user seems to want one, ask instead, naming it: "Want me to make a 3D model of X?" — a yes will start it.\n\n` +
     // Seen live: "they're fixed by the platform", "I don't have visibility
@@ -7519,6 +7530,17 @@ Now generate code for this request: "${message}"`;
         aiResponse = what
           ? `I haven't started that yet. Want me to ${madeInReply.kind === "3D" ? "make" : "generate"} ${what}?`
           : `I haven't actually started anything. Tell me what you'd like — for example "make a 3D model of a fox" or "generate a picture of a fox" — and I'll make it.`;
+      }
+    }
+
+    // With a model of the user's own open, the chat model can't edit it: an offer to ("Want me to do
+    // that now?") would be answered by a yes that does nothing, so the offer becomes how to ask.
+    if (!wantsModification && !hasAnyProposal && !isPureJsonResponse && openEditableModel(openModelId)) {
+      const fixed = replaceEditOffer(aiResponse);
+      if (fixed) {
+        console.log("[model] The reply offered an edit the edit tool can't act on a yes to — replaced with how to ask.");
+        if (canStream) streamWrite({ type: "reset", status: "One moment..." });
+        aiResponse = fixed;
       }
     }
 
