@@ -92,7 +92,7 @@ export interface ToolOp {
 }
 
 export interface ModelCommand {
-  kind: "edit" | "info" | "undo" | "fusion" | "download";
+  kind: "edit" | "info" | "undo" | "fusion" | "download" | "print";
   ops: ToolOp[];
   copy: boolean | null; // true: "as a copy". false: "edit it directly". null: not said.
   unclear: string[];    // parts of the message I couldn't turn into an edit
@@ -304,6 +304,20 @@ export function parseModelCommand(message: string): ModelCommand | null {
 
   if (new RegExp(String.raw`\b(?:send|import|open|put|bring|load)\s+${REF}\s+(?:in(?:to)?|to|over\s+to)\s+fusion(?:\s*360)?\b`).test(m)) {
     return { kind: "fusion", ops: [], copy: null, unclear: [] };
+  }
+
+  // Slice it for the printer (and offer to hand it off). The wording has to name the
+  // model or be just the verb, so "print the invoice" or "is it printable?" never match.
+  const LEAD = String.raw`(?:(?:ok(?:ay)?|now|please|can you|could you|would you|let's|lets|i want to|i'd like to|i would like to|go ahead and)\s+)*`;
+  const PRINT_TAIL = String.raw`(?:\s+(?:now|please|for me|for the printer|on the printer|on my printer|for printing))*\s*[.!?]?$`;
+  if (
+    new RegExp(String.raw`^${LEAD}(?:print|slice|3d[\s-]?print)\s+${REF}${PRINT_TAIL}`).test(m) ||
+    new RegExp(String.raw`^${LEAD}(?:print|slice)${PRINT_TAIL}`).test(m) ||
+    new RegExp(String.raw`\bsend\s+${REF}\s+to\s+(?:the\s+|my\s+)?(?:3d\s+)?printer\b`).test(m) ||
+    new RegExp(String.raw`\b(?:get|prepare|make)\s+${REF}\s+ready\s+(?:to|for)\s+(?:print|printing)\b|\bprepare\s+${REF}\s+for\s+printing\b`).test(m) ||
+    /\bhow\s+long\s+(?:would|will|does|do)\s+(?:it|this|that)\s+(?:take\s+)?to\s+print\b|\bhow\s+much\s+(?:filament|plastic|material)\s+(?:would|will|does)\b/.test(m)
+  ) {
+    return { kind: "print", ops: [], copy: null, unclear: [] };
   }
 
   const dl = m.match(new RegExp(String.raw`\b(?:export|download|save|give\s+me)\s+${REF}\s+(?:as|in)\s+(?:an?\s+)?(stl|obj|ply|glb)\b`));

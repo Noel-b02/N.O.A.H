@@ -84,8 +84,10 @@ to a third-party API by default.
   edit a model he asks whether to edit it directly or keep it and save an
   edited copy, and remembers the answer for that model. "Undo" takes back the
   last direct edit, and the viewer has Download buttons (STL/OBJ/PLY) and
-  "send it to Fusion". Files are read as millimetres, and 3MF opens too. The
-  mesh work lives in `image23d/model_tool.py`;
+  "send it to Fusion". Say "print it" and Noah checks it fits your printer's
+  plate, slices it with Bambu Studio and, when you reply "print", hands it to
+  Bambu Connect (see `PRINTER_SETUP.md`). Files are read as millimetres, and 3MF
+  opens too. The mesh work lives in `image23d/model_tool.py`;
   the wording rules in `modelEdit.ts` (checked by `npx tsx scripts/modelcheck.ts`).
 - **Self-modification**: Noah can propose changes to its own source code,
   staged as a draft git branch/commit for you to review and approve or

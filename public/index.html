@@ -1898,7 +1898,7 @@
         }
         await openModelViewerPanelById(data.id);
         appendMessage('assistant',
-          `Opened "${data.subject}": ${data.description}.\n\nTell me what to change, for example "make it 10mm taller", "cut it in half", "remove the top 5mm" or "repair it". I keep my own copy, so the file you picked is never changed.`);
+          `Opened "${data.subject}": ${data.description}.\n\nTell me what to change, for example "make it 10mm taller", "cut it in half", "remove the top 5mm" or "repair it". When it looks right, say "print it" and I'll slice it for the printer. I keep my own copy, so the file you picked is never changed.`);
       } catch (err) {
         appendMessage('system', `COULDN'T OPEN ${file.name}: ${err.message}`);
       }

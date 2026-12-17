@@ -98,6 +98,15 @@ this, so if it recurs, something about that invocation has regressed.
 - `launchBambuConnect()` — used only after you reply "print" to a pending
   confirmation; opens `bambu-connect://import-file?path=...&name=...` so
   Bambu Connect takes over from there. Never runs automatically.
+- `sliceUploadedModel()` — "print it" on a model you opened yourself (a
+  downloaded STL, say). Checks the model fits the plate (read from the machine
+  profile), slices a temporary copy with the same CLI step, and waits for your
+  "print". Holes are closed in the temporary copy only, so your model is never
+  changed. It prints standing as it sits in the viewer, with no supports, so
+  flip or rotate it first if it needs to go on a different face. Editing,
+  undoing or discarding the model throws a waiting slice away.
+- The filament weight is worked out from the filament length (1.75 mm PLA),
+  because the profile's own figure comes out as 0 g. Treat it as roughly right.
 
 ## Known limitations — read before relying on this
 
