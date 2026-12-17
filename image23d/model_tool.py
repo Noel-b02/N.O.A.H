@@ -6,6 +6,7 @@ One script, a few sub-commands, each printing one line of JSON on stdout:
   inspect <work.ply>
   op      <in.ply> <out.ply> <view.glb> <operation> [key=value ...]
   view    <work.ply> <view.glb>
+  picture <work.ply> <out.png>   (a plain picture of the model, for something that looks at it)
   export  <work.ply> <out.stl|obj|3mf|ply|glb> [scale=<factor>]
 
 The "work" mesh is the source of truth: a PLY in the model's own coordinates,
@@ -74,6 +75,62 @@ def write_view(mesh, glb_path):
     view.apply_scale(0.001)
     os.makedirs(os.path.dirname(os.path.abspath(glb_path)), exist_ok=True)
     view.export(glb_path)
+
+
+def _render_panel(mesh, az, el, size, samples=700000):
+    """One shaded picture of a mesh as a size x size greyscale array.
+
+    No GPU or window needed: points are scattered over the surface, shaded by
+    which way they face, and the nearest one wins each pixel.
+    """
+    points, face_index = trimesh.sample.sample_surface(mesh, samples)
+    normals = mesh.face_normals[face_index]
+    points = points - mesh.bounds.mean(axis=0)
+    a, e = np.radians(az), np.radians(el)
+    toward = np.array([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
+    up = np.array([0.0, 1.0, 0.0]) if abs(toward[2]) > 0.98 else np.array([0.0, 0.0, 1.0])
+    right = np.cross(up, toward)
+    right /= np.linalg.norm(right)
+    above = np.cross(toward, right)
+    x, y, depth = points @ right, points @ above, points @ toward
+    light = toward + 0.6 * right + 0.8 * above
+    light /= np.linalg.norm(light)
+    shade = np.abs(normals @ light)                  # two-sided: scans often have flipped faces
+    grey = (70 + 170 * shade).clip(0, 255).astype(np.uint8)
+    scale = size * 0.45 / max(float(np.abs(x).max()), float(np.abs(y).max()), 1e-6)
+    col = (x * scale + size / 2).astype(int)
+    row = (size / 2 - y * scale).astype(int)
+    # Each point covers a 2x2 patch so the surface has no gaps; far points first so near ones overwrite them.
+    cols = np.concatenate([col + dx for dx in (0, 1) for _ in (0, 1)])
+    rows = np.concatenate([row + dy for _ in (0, 1) for dy in (0, 1)])
+    depths = np.tile(depth, 4)
+    greys = np.tile(grey, 4)
+    keep = (cols >= 0) & (cols < size) & (rows >= 0) & (rows < size)
+    cols, rows, depths, greys = cols[keep], rows[keep], depths[keep], greys[keep]
+    order = np.argsort(depths)
+    image = np.full((size, size), 255, dtype=np.uint8)
+    image[rows[order], cols[order]] = greys[order]
+    return image
+
+
+def write_picture(mesh, png_path, size=448):
+    """Two views side by side: the whole file, then its biggest single part close up.
+
+    A file from a model site is often a whole print plate with the parts laid out
+    apart, so the whole-file view alone can make the real subject tiny.
+    """
+    from PIL import Image
+    panels = [_render_panel(mesh, 40, 28, size)]
+    pieces = mesh.split(only_watertight=False)
+    if len(pieces) > 1:
+        biggest = max(pieces, key=lambda p: len(p.faces))
+        panels.append(_render_panel(biggest, 40, 28, size))
+    else:
+        panels.append(_render_panel(mesh, 0, 90, size))   # from straight above
+    image = Image.fromarray(np.hstack(panels), mode="L")
+    os.makedirs(os.path.dirname(os.path.abspath(png_path)), exist_ok=True)
+    image.save(png_path)
+    return {"panels": len(panels), "pieces": len(pieces)}
 
 
 def save_work(mesh, ply_path):
@@ -392,6 +449,10 @@ def main(argv):
         mesh = trimesh.load(argv[2])
         write_view(mesh, argv[3])
         return {"ok": True}
+
+    if cmd == "picture":
+        mesh = load_any(argv[2])
+        return {"ok": True, **write_picture(mesh, argv[3])}
 
     if cmd == "op":
         src, dst, view, name = argv[2:6]

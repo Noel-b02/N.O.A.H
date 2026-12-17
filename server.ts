@@ -16,7 +16,7 @@ import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
-import { runModelTool, parseModelCommand, describeModel, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
+import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
 
 dotenv.config();
 
@@ -2947,6 +2947,9 @@ interface GeneratedModelEntry {
   editMode?: "inplace" | "copy"; // the answer to "edit this one or make a copy?", once given
   canUndo?: boolean;
   info?: MeshInfo;
+  // What the model is, in a few words ("a ring"), from the vision model looking at a picture of it.
+  // Worked out once, the first time the user calls the model by what it is instead of "it".
+  looksLike?: string;
 }
 
 function loadModelsIndex(): GeneratedModelEntry[] {
@@ -3544,6 +3547,39 @@ function cannotEditReply(entry: GeneratedModelEntry, topic: "fit" | "other" = "o
   return `I can't do that to "${entry.subject}" yet: I can't reshape a model into something else or add features like holes, text or rounded edges. ${can}`;
 }
 
+// Looks at a picture of the model and says what it is ("a ring"). Remembered on the model, so the
+// 9B vision model only loads once per model. Not remembered when it fails, so a later turn can retry.
+async function lookAtModel(entry: GeneratedModelEntry): Promise<string> {
+  if (entry.looksLike !== undefined) return entry.looksLike;
+  fs.mkdirSync(IMAGE23D_TMP_DIR, { recursive: true });
+  const png = path.join(IMAGE23D_TMP_DIR, `${entry.id}-look.png`);
+  try {
+    const pic = await modelTool(["picture", workMesh(entry.id), png]);
+    if (!pic.ok) { console.warn(`[model] Couldn't draw a picture of "${entry.subject}": ${pic.error ?? "unknown error"}`); return ""; }
+    const raw = await callOllamaModel(lookPrompt(entry.subject), 60, CODE_MODEL, 120000, 0, [fs.readFileSync(png).toString("base64")]);
+    const look = cleanLook(raw);
+    console.log(`[model] Looked at "${entry.subject}": ${look ? `"${look}"` : "nothing usable"} (model said ${JSON.stringify(raw.trim().slice(0, 80))})`);
+    updateModelEntry(entry.id, e => { e.looksLike = look; });
+    return look;
+  } catch (err: any) {
+    console.warn("[model] Looking at the model failed:", err.message);
+    return "";
+  } finally {
+    fs.rm(png, { force: true }, () => {});
+  }
+}
+
+// "make the ring fit a finger" -> "make it fit a finger". The model answers to the words in its own
+// name; when those don't cover the noun, it is looked at once (lookAtModel) to see what it is.
+async function wordItAsIt(message: string, entry: GeneratedModelEntry): Promise<string | null> {
+  let check = swapReferentForIt(message, modelWords(entry.subject, entry.looksLike));
+  if (check && "needsLook" in check && entry.looksLike === undefined) {
+    const look = await lookAtModel(entry);
+    check = look ? swapReferentForIt(message, modelWords(entry.subject, look)) : null;
+  }
+  return check && "swapped" in check ? check.swapped : null;
+}
+
 // Looks up how big something is ("rtx 3060ti x trio"): a web search, the small model
 // reads the results, and the answer only counts if its numbers really are in them
 // (checkSizeAnswer). null when the search is down or nothing clear turns up.
@@ -3565,6 +3601,14 @@ async function lookUpObjectSize(target: string): Promise<ObjectSize | null> {
 // ask which side should match. Which way round a part has to go can't be worked out
 // from the sizes alone, so the resize itself stays the user's call.
 async function fitReply(entry: GeneratedModelEntry, target: string): Promise<string> {
+  // A body ("the average man's ring finger"): no stated size to look up, and the fit depends on an
+  // opening the tool can't measure or change. Say so, and give what can be done.
+  if (isBodyTarget(target)) {
+    const finger = /\bfinger\b/i.test(target)
+      ? ' For reference, a man\'s ring usually needs an inside diameter of about 19 to 20 mm (roughly US size 9 to 10).'
+      : "";
+    return `"${entry.subject}" has to fit ${target}, which comes down to the size of its opening, and I can't measure or change that: I can only resize the whole model, which changes the outside too.${finger} If you measure the opening yourself (calipers across the inside), tell me and I'll scale the whole model by the difference: for a 17 mm opening that should be 19.5 mm, that's "make it 15% bigger". I haven't changed anything.`;
+  }
   const found = await lookUpObjectSize(target);
   if (!found) {
     return `I looked for the size of "${target}" online but couldn't find it stated clearly. ${cannotEditReply(entry, "fit")}`;
@@ -3607,8 +3651,17 @@ async function handleModelTurn(message: string, openModelId?: string | null): Pr
     return { response: `Okay, I'll ask whether to edit "${entry.subject}" directly or make a copy next time.` };
   }
 
-  const command = parseModelCommand(text);
-  if (!command) return null;
+  let command = parseModelCommand(text);
+  if (!command) {
+    // Not worded as "it"/"this model" — maybe "the ring". If that noun is the model, read it as "it";
+    // and if it is the model but the wording still isn't something that can be done, say so honestly
+    // instead of letting the general chat model claim no model is open.
+    const asIt = await wordItAsIt(text, entry);
+    if (!asIt) return null;
+    console.log(`[model] Read "${text}" as: "${asIt}"`);
+    command = parseModelCommand(asIt);
+    if (!command) return { response: cannotEditReply(entry, "other") };
+  }
   if (command.kind === "ask") return { response: command.question ?? "Could you say a bit more about what to change?" };
   if (command.kind === "cannot") {
     if (command.topic === "fit" && command.target) return { response: await fitReply(entry, command.target) };
