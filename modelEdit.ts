@@ -92,11 +92,13 @@ export interface ToolOp {
 }
 
 export interface ModelCommand {
-  kind: "edit" | "info" | "undo" | "fusion" | "download" | "print";
+  kind: "edit" | "info" | "undo" | "fusion" | "download" | "print" | "ask" | "cannot";
   ops: ToolOp[];
   copy: boolean | null; // true: "as a copy". false: "edit it directly". null: not said.
   unclear: string[];    // parts of the message I couldn't turn into an edit
   format?: string;      // for "download"
+  question?: string;    // for "ask": what to ask back (nothing has been changed)
+  topic?: "fit" | "other"; // for "cannot": what kind of thing was asked for
 }
 
 const REF = String.raw`(?:it|this|that|the\s+(?:model|part|mesh|thing|object|file|print))`;
@@ -294,6 +296,21 @@ function clausesOf(m: string): string[] {
   return m.split(/\s*(?:,\s*and\s+then|,\s*then|\band\s+then\b|\bthen\b|[,;]|\band\b|\balso\b|\bafter\s+that\b)\s*/).map(s => s.trim()).filter(Boolean);
 }
 
+// Things people ask of a model that these tools can't do: reshaping it into
+// something else, making it fit a named object, adding holes or text, rounding
+// edges. Only checked once nothing above understood the message, and only on
+// wording that is clearly about the model, so ordinary chat is left alone.
+function asksForSomethingBeyondEditing(m: string): ModelCommand | null {
+  const cannot = (topic: "fit" | "other"): ModelCommand => ({ kind: "cannot", ops: [], copy: null, unclear: [], topic });
+  if (new RegExp(String.raw`\b(?:make|get|have|let)\s+${REF}\s+(?:to\s+)?fit\b|\b(?:adapt|adjust)\s+${REF}\s+(?:to|so\s+(?:it|that))\s+(?:fit|work)`).test(m)) return cannot("fit");
+  if (
+    new RegExp(String.raw`\b(?:turn|convert|change|reshape|redesign|morph|transform|rework|remodel)\s+${REF}\s+into\b`).test(m) ||
+    /\b(?:edit|modify|change|adapt|alter|rework|redo)\s+(?:this|the)\s+(?:file|model|part|mesh|stl)\s+(?:so|to|into)\b/.test(m) ||
+    /\b(?:drill|carve|engrave|emboss|fillet|chamfer|bevel|hollow(?:\s+(?:it\s+)?out)?|round\s+(?:off|the)\s+(?:the\s+)?(?:corners?|edges?)|(?:add|put|make|cut)\s+(?:a\s+|some\s+|the\s+)?(?:holes?|slots?|screw\s+holes?|threads?|ribs?)|(?:thicker|thinner)\s+walls?|walls?\s+(?:thicker|thinner))\b/.test(m)
+  ) return cannot("other");
+  return null;
+}
+
 export function parseModelCommand(message: string): ModelCommand | null {
   const m = message.toLowerCase().replace(/[“”]/g, '"').replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim();
   if (!m) return null;
@@ -330,6 +347,19 @@ export function parseModelCommand(message: string): ModelCommand | null {
   const copy = COPY_WORDS.test(m) ? true : DIRECT_WORDS.test(m) ? false : null;
   const cleaned = m.replace(COPY_WORDS, " ").replace(DIRECT_WORDS, " ");
 
+  // "Cut it in half" doesn't say which half to keep. Asking beats guessing: the
+  // old guess (both halves, laid side by side) doubled the width. Saying "split"
+  // or "lay them flat" still gives both halves.
+  if (
+    new RegExp(String.raw`\b(?:cut|slice|chop|saw)\s+${REF}\s+(?:in\s+(?:half|two)|into\s+(?:two|halves|2))\b`).test(cleaned) &&
+    !/\b(?:split|side\s+by\s+side|lay|laid|flat|both|each)\b/.test(cleaned)
+  ) {
+    return {
+      kind: "ask", ops: [], copy: null, unclear: [],
+      question: 'Which half should I keep? Say "keep the top half" (or bottom, left, right, front or back), or say "split it in half" to get both halves laid out side by side. I haven\'t changed anything yet.',
+    };
+  }
+
   const ops: ToolOp[] = [];
   const unclear: string[] = [];
   const clauses = clausesOf(cleaned);
@@ -343,10 +373,10 @@ export function parseModelCommand(message: string): ModelCommand | null {
   if (ops.length === 0) {
     const whole = parseClause(cleaned);
     if (whole) return { kind: "edit", ops: [whole], copy, unclear: [] };
-    return null;
+    return asksForSomethingBeyondEditing(m);
   }
   // Pieces like "please" or "can you make it 10mm taller" are not worth reporting.
-  const worth = unclear.filter(u => /\d|\b(?:cut|rotate|mirror|scale|taller|wider|bigger|smaller|flip|flat)/.test(u));
+  const worth = unclear.filter(u => !/\b(?:lay|laid|side\s+by\s+side)\b/.test(u) && /\d|\b(?:cut|rotate|mirror|scale|taller|wider|bigger|smaller|flip|flat)/.test(u));
   return { kind: "edit", ops, copy, unclear: worth };
 }
 
