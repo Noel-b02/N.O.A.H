@@ -345,6 +345,7 @@ interface PendingPrintJob {
   estimatedTimeMin: number | null;
   estimatedFilamentG: number | null;
   createdAt: number;
+  modelId?: string; // the model it was sliced from, so a different open model never confirms it
 }
 // Deliberately NOT decremented/cleared by an unrelated intervening message
 // like the sticky-recall/search followups above are — a pending print
@@ -2785,6 +2786,7 @@ interface SliceResult {
   estimatedFilamentG?: number;
   error?: string;
   knownCliBug?: boolean;
+  doesNotFit?: boolean; // the slicer found nothing fully on the plate
 }
 
 // Extracts the header of Metadata/plate_1.gcode from inside the sliced
@@ -2803,6 +2805,11 @@ interface SliceResult {
 // host spec the way Unix tar does. System32's real tar.exe doesn't have
 // that problem.
 const WINDOWS_TAR_EXE = "C:/Windows/System32/tar.exe";
+
+// The sliced header's weight is 0.00 g when the filament profile has no density
+// (the one in use doesn't), so fall back to working it out from the filament
+// length: 1.75 mm PLA at 1.24 g/cm³. A rough figure, which the reply says ("roughly").
+const PLA_GRAMS_PER_MM_OF_FILAMENT = (Math.PI * 0.875 * 0.875 * 1.24) / 1000;
 
 function parseSliceEstimate(gcode3mfPath: string): Promise<{ estimatedTimeMin: number | null; estimatedFilamentG: number | null }> {
   return new Promise((resolve) => {
@@ -2826,7 +2833,11 @@ function parseSliceEstimate(gcode3mfPath: string): Promise<{ estimatedTimeMin: n
         }
       }
       const weightMatch = buffer.match(/total filament weight \[g\]\s*:\s*([\d.]+)/i);
-      const estimatedFilamentG = weightMatch ? parseFloat(weightMatch[1]) : null;
+      const lengthMatch = buffer.match(/total filament length \[mm\]\s*:\s*([\d.]+)/i);
+      let estimatedFilamentG = weightMatch ? parseFloat(weightMatch[1]) : null;
+      if (!estimatedFilamentG && lengthMatch) {
+        estimatedFilamentG = Math.round(parseFloat(lengthMatch[1]) * PLA_GRAMS_PER_MM_OF_FILAMENT * 10) / 10;
+      }
 
       resolve({ estimatedTimeMin, estimatedFilamentG });
     };
@@ -2876,6 +2887,7 @@ function sliceModel(meshPath: string): Promise<SliceResult> {
     // explicit cwd it landed in the repo root. Pointing it at the same
     // directory as the output file keeps it alongside the other
     // already-gitignored generation artifacts instead.
+    const startedAt = Date.now();
     const child = spawn(BAMBU_STUDIO_EXE, args, { cwd: path.dirname(gcodePath) });
     let stderr = "";
     let stdout = "";
@@ -2891,9 +2903,21 @@ function sliceModel(meshPath: string): Promise<SliceResult> {
         // distinguish it from a generic failure so the reply is actionable
         // instead of an opaque "slicing failed."
         const knownCliBug = /nozzle_volume_type/i.test(combined);
+        // The CLI leaves its real reason in result.json, not on stdout/stderr.
+        let reason = "";
+        let doesNotFit = false;
+        try {
+          const resultFile = path.join(path.dirname(gcodePath), "result.json");
+          if (fs.statSync(resultFile).mtimeMs >= startedAt - 1000) {
+            const r = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+            reason = r.error_string ?? "";
+            doesNotFit = r.return_code === -50 || /no object fully inside/i.test(reason);
+          }
+        } catch { /* no result.json — fall back to whatever was printed */ }
         resolve({
           success: false,
-          error: knownCliBug
+          doesNotFit,
+          error: reason && !combined.trim() ? `Slicing failed: ${reason}` : knownCliBug
             ? 'Bambu Studio\'s CLI slicer hit a known bug on this printer profile ("nozzle_volume_type" error) — see PRINTER_SETUP.md\'s Known Limitations. Slice this one manually in Bambu Studio instead.'
             : `Slicing failed: ${combined || "no output captured"}`,
           knownCliBug,
@@ -3320,6 +3344,7 @@ async function editModel(entry: GeneratedModelEntry, ops: ToolOp[], mode: "inpla
     if (mode === "inplace") {
       fs.copyFileSync(workMesh(entry.id), previousMesh(entry.id));
       fs.copyFileSync(input, workMesh(entry.id));
+      dropPendingPrintFor(entry.id);
       fs.rm(path.join(MODELS_DIR, stored.filename), { force: true }, () => {});
       stored.filename = viewerName;
       stored.canUndo = true;
@@ -3362,10 +3387,122 @@ async function undoModelEdit(entry: GeneratedModelEntry): Promise<boolean> {
   if (!view.ok) return false;
   fs.copyFileSync(previousMesh(entry.id), workMesh(entry.id));
   fs.rmSync(previousMesh(entry.id), { force: true });
+  dropPendingPrintFor(entry.id);
   const oldView = entry.filename;
   updateModelEntry(entry.id, e => { e.filename = viewerName; e.canUndo = false; if (inspected.info) e.info = inspected.info; });
   fs.rm(path.join(MODELS_DIR, oldView), { force: true }, () => {});
   return true;
+}
+
+// Plate size of the configured printer, read from its machine profile and the
+// profiles that one inherits from, so a model that can't fit is caught before the
+// slicer fails with a vague message. null when the profile can't be read.
+function printerPlate(): { x: number; y: number; z: number } | null {
+  try {
+    let file = BAMBU_MACHINE_PROFILE;
+    let area: string[] | null = null;
+    let height: number | null = null;
+    for (let i = 0; file && i < 6 && fs.existsSync(file); i++) {
+      const p = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!area && Array.isArray(p.printable_area)) area = p.printable_area;
+      if (height === null && p.printable_height) height = parseFloat(p.printable_height);
+      file = p.inherits ? path.join(path.dirname(file), `${p.inherits}.json`) : "";
+    }
+    if (!area || !height || Number.isNaN(height)) return null;
+    const points = area.map(s => s.split("x").map(Number));
+    const xs = points.map(p => p[0]);
+    const ys = points.map(p => p[1]);
+    const plate = { x: Math.max(...xs) - Math.min(...xs), y: Math.max(...ys) - Math.min(...ys), z: height };
+    return Object.values(plate).every(v => Number.isFinite(v) && v > 0) ? plate : null;
+  } catch {
+    return null;
+  }
+}
+
+const printTimeText = (min: number) => (min >= 60 ? `${Math.floor(min / 60)} h ${min % 60} min` : `${min} min`);
+
+// Throws away a sliced-but-unsent print (its file too) once the model it was cut
+// from has changed or gone, so "print" can never send an out-of-date shape.
+function dropPendingPrintFor(modelId: string): void {
+  if (pendingPrintJob?.modelId !== modelId) return;
+  try { fs.unlinkSync(pendingPrintJob.gcodePath); } catch { /* already gone */ }
+  pendingPrintJob = null;
+}
+
+// "print it" on a model the user brought in: slice a temporary copy with the
+// printer's own profile, then wait for an explicit "print", which hands the file
+// to Bambu Connect where the user confirms again. The model itself is never
+// changed (holes are closed in the temporary copy only).
+async function sliceUploadedModel(entry: GeneratedModelEntry): Promise<ModelTurnReply> {
+  const info = entry.info ?? (await modelTool(["inspect", workMesh(entry.id)])).info;
+  if (!info) return { response: `I couldn't read "${entry.subject}" to slice it.` };
+  const [w, d, h] = info.extents;
+
+  const plate = printerPlate();
+  if (plate && (w > plate.x || d > plate.y || h > plate.z)) {
+    const room = Math.min(plate.x / w, plate.y / d, plate.z / h);
+    const suggestion = Math.floor(Math.max(w, d, h) * room * 0.95);
+    return {
+      response: `"${entry.subject}" is ${sizeText(info)}, and the printer's plate is ${plate.x} × ${plate.y} × ${plate.z} mm, so it won't fit. Make it smaller (say "make it ${suggestion}mm" to shrink it to fit) and I'll slice it again.`,
+    };
+  }
+
+  fs.mkdirSync(IMAGE23D_TMP_DIR, { recursive: true });
+  const stamp = `${slugify(entry.subject)}-${Date.now()}`;
+  const temps: string[] = [];
+  const temp = (name: string) => { const p = path.join(IMAGE23D_TMP_DIR, `${stamp}${name}`); temps.push(p); return p; };
+  try {
+    let source = workMesh(entry.id);
+    let note = "";
+    if (!info.watertight) {
+      const fixed = temp("-fixed.ply");
+      const r = await modelTool(["op", source, fixed, temp("-fixed.glb"), "repair"]);
+      if (r.ok) { source = fixed; note = " I closed some holes in a temporary copy to slice it; your model is unchanged."; }
+    }
+
+    const obj = temp(".obj");
+    const exported = await modelTool(["export", source, obj]);
+    if (!exported.ok) return { response: `I couldn't prepare "${entry.subject}" for slicing: ${exported.error ?? "unknown error"}` };
+    let result = await sliceModel(obj);
+
+    // Same last resort as generated models: rebuild it as a solid and try once more.
+    if (!result.success && !result.doesNotFit && !result.knownCliBug) {
+      const solid = temp("-solid.ply");
+      const rebuilt = await modelTool(["op", workMesh(entry.id), solid, temp("-solid.glb"), "rebuild"]);
+      if (rebuilt.ok) {
+        const solidObj = temp("-solid.obj");
+        if ((await modelTool(["export", solid, solidObj])).ok) {
+          result = await sliceModel(solidObj);
+          if (result.success) note = " I had to rebuild the shape slightly to get it to slice (in a temporary copy; your model is unchanged).";
+        }
+      }
+    }
+
+    if (result.doesNotFit) {
+      return { response: `The slicer says "${entry.subject}" doesn't fit on the plate${plate ? ` (${plate.x} × ${plate.y} × ${plate.z} mm)` : ""}. Make it a bit smaller and I'll try again.` };
+    }
+    if (!result.success || !result.gcodePath) {
+      return { response: `I couldn't slice "${entry.subject}": ${result.error ?? "unknown error"}${info.watertight ? "" : ' Try "rebuild it" to turn it into a clean solid first.'}` };
+    }
+
+    if (pendingPrintJob) { try { fs.unlinkSync(pendingPrintJob.gcodePath); } catch { /* already gone */ } }
+    pendingPrintJob = {
+      gcodePath: result.gcodePath,
+      subject: entry.subject,
+      estimatedTimeMin: result.estimatedTimeMin ?? null,
+      estimatedFilamentG: result.estimatedFilamentG ?? null,
+      createdAt: Date.now(),
+      modelId: entry.id,
+    };
+    const estimate = result.estimatedTimeMin
+      ? ` It should take about ${printTimeText(result.estimatedTimeMin)}${result.estimatedFilamentG ? ` and use roughly ${result.estimatedFilamentG} g of filament` : ""}.`
+      : "";
+    return {
+      response: `Sliced "${entry.subject}" (${sizeText(info)}) and it's ready to print.${estimate} It prints standing as it sits in the viewer, with no supports; if that's the wrong way up, say "flip it upside down" or "rotate it 90 degrees on x" and ask me to print again.${note} Reply "print" to hand it off to Bambu Connect (you'll confirm there), or ignore this to skip.`,
+    };
+  } finally {
+    for (const t of temps) fs.rm(t, { force: true }, () => {});
+  }
 }
 
 // What a chat turn about a model hands back to the page.
@@ -3460,6 +3597,8 @@ async function handleModelTurn(message: string, openModelId?: string | null): Pr
     fs.rm(forFusion, { force: true }, () => {});
     return { response: sent.success ? `Sent "${entry.subject}" to Fusion 360.` : `Fusion didn't take it: ${sent.error ?? "unknown error"}` };
   }
+
+  if (command.kind === "print") return await sliceUploadedModel(entry);
 
   // An edit. Which way: said in the message, else remembered for this model, else ask.
   const mode = command.copy === true ? "copy" : command.copy === false ? "inplace" : entry.editMode;
@@ -3989,6 +4128,7 @@ app.delete('/api/models/:id', (req, res) => {
   fs.rm(path.join(MODELS_DIR, entry.filename), { force: true }, (err) => {
     if (err) console.error("Failed to delete discarded model file:", entry.filename, err.message);
   });
+  dropPendingPrintFor(entry.id);
   if (entry.editable) fs.rm(workFolder(entry.id), { recursive: true, force: true }, () => {});
   saveModelsIndex(entries.filter(e => e.id !== req.params.id));
   res.json({ success: true });
@@ -4724,7 +4864,9 @@ app.post('/api/chat', async (req, res) => {
   if (pendingPrintJob) {
     if (Date.now() - pendingPrintJob.createdAt > PENDING_PRINT_EXPIRY_MS) {
       pendingPrintJob = null;
-    } else if (PRINT_CONFIRM_PATTERN.test(message.trim())) {
+    } else if (PRINT_CONFIRM_PATTERN.test(message.trim()) && !(pendingPrintJob.modelId && openModelId && pendingPrintJob.modelId !== openModelId)) {
+      // (A different model being open means "print it" is about that one, not
+      // the slice waiting for another — it falls through and gets its own.)
       const job = pendingPrintJob;
       pendingPrintJob = null;
       requestInFlight = false;
@@ -6475,6 +6617,7 @@ Now generate code for this request: "${message}"`;
                     estimatedTimeMin: sliceResult.estimatedTimeMin ?? null,
                     estimatedFilamentG: sliceResult.estimatedFilamentG ?? null,
                     createdAt: Date.now(),
+                    ...(generatedModel ? { modelId: generatedModel.id } : {}),
                   };
                   const estimateText = sliceResult.estimatedTimeMin
                     ? ` Estimated print time: ${sliceResult.estimatedTimeMin} min${sliceResult.estimatedFilamentG ? `, ~${sliceResult.estimatedFilamentG}g filament` : ""}.`

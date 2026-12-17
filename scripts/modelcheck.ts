@@ -76,6 +76,15 @@ expect("undo that", "undo");
 expect("send it to fusion", "fusion");
 expect("put it into Fusion 360", "fusion");
 expect("download it as stl", "download:stl");
+// Printing
+for (const w of ["print it", "print this", "Print the model", "slice it", "slice this for the printer", "please print it now",
+  "can you print this?", "let's print it", "I want to print it", "send it to the printer", "send this to my printer",
+  "get it ready to print", "prepare it for printing", "print", "slice", "3d print it",
+  "how long would it take to print this", "how much filament would it use"]) expect(w, "print");
+for (const w of ["print the invoice", "print out the shopping list", "printer settings", "don't print it", "I printed it yesterday", "what printer do I have"]) expect(w, null);
+// These stay what they were: a health/size question, and a repair
+expect("is it printable?", "info");
+expect("how big is it when printed", "info");
 expect("export the model as obj", "download:obj");
 // Things that are not about the model
 expect("how big is the moon", null);
