@@ -2,7 +2,8 @@
 //   npx tsx scripts/modelcheck.ts
 import {
   fitTargetOf, checkSizeAnswer, parseModelCommand, nextCopyName, safeModelName,
-  modelWords, swapReferentForIt, cleanLook, isBodyTarget, replaceEditOffer, answerToWhichHalf, WHICH_HALF_QUESTION } from "../modelEdit";
+  modelWords, swapReferentForIt, cleanLook, isBodyTarget, replaceEditOffer, answerToWhichHalf, WHICH_HALF_QUESTION,
+  pointedAtPart, pointsAtAPart, opsForSelection } from "../modelEdit";
 
 let failed = 0;
 function expect(message: string, want: string | null, copy?: boolean | null) {
@@ -210,6 +211,33 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
   expect("make it 10mm in diameter", "scale-diameter:mm=10");
   expect("change the diameter of it to 2 inches", "scale-diameter:mm=50.8");
   expect("make the diameter 10mm as a copy", "scale-diameter:mm=10", true);
+  // a part picked in the viewer
+  eq("pick: this wall", pointedAtPart("make this wall 10mm tall"), "make it 10mm tall");
+  eq("pick: that section", pointedAtPart("make that section 2cm longer"), "make it 2cm longer");
+  eq("pick: the selected part", pointedAtPart("make the selected part 20% bigger"), "make it 20% bigger");
+  eq("pick: this diameter", pointedAtPart("make this diameter 10mm"), "make the diameter 10mm");
+  eq("pick: the hole", pointedAtPart("make the hole 8mm wide"), "make it 8mm wide");
+  eq("pick: not a part word", pointedAtPart("make the toaster bigger"), null);
+  eq("pick: plain it", pointedAtPart("make it 10mm taller"), null);
+  eq("pick: points at a part (edit wording)", pointsAtAPart("make this wall 10mm tall"), true);
+  eq("pick: points at a part (not edit wording)", pointsAtAPart("what is this wall made of"), false);
+  eq("pick: 'the hole' alone doesn't point here", pointsAtAPart("make the hole 8mm wide"), false);
+  expect("make it 10mm tall", "scale-axis:axis=z,mode=set,value=10");
+  expect("make the diameter 10mm", "scale-diameter:mm=10");
+  expect("delete this", "delete-part:");
+  expect("remove this wall", "delete-part:");
+  expect("delete the selected part", "delete-part:");
+  expect("please get rid of the selection", "delete-part:");
+  expect("delete this as a copy", "delete-part:", true);
+  eq("delete: 'delete it' could mean everything, so no", parseModelCommand("delete it"), null);
+  eq("delete: 'remove the top 5mm' is still a cut", parseModelCommand("remove the top 5mm")?.ops[0]?.name, "cut");
+  const sel = { modelId: "m", scope: "part" as const, id: 7 };
+  const ok = opsForSelection(parseModelCommand("make it 10mm tall")!.ops, sel);
+  eq("selection: scale-axis becomes a part-op", "ops" in ok ? ok.ops.map(o => [o.name, o.params.scope, o.params.part, o.params.inner, o.params.axis, o.params.value]) : ok, [["part-op", "part", 7, "scale-axis", "z", 10]]);
+  const del = opsForSelection(parseModelCommand("delete this")!.ops, { ...sel, scope: "piece" });
+  eq("selection: delete a piece", "ops" in del ? [del.ops[0].params.scope, del.ops[0].params.inner] : del, ["piece", "delete-part"]);
+  eq("selection: mirror is whole-model only", "problem" in opsForSelection(parseModelCommand("mirror it")!.ops, sel), true);
+  eq("selection: a cut is whole-model only", "problem" in opsForSelection(parseModelCommand("remove the top 5mm")!.ops, sel), true);
   eq("body: finger", isBodyTarget("average man's ring finger"), true);
   eq("body: wrist", isBodyTarget("my wrist"), true);
   eq("body: a product", isBodyTarget("rtx 3060ti x trio"), false);

@@ -16,7 +16,7 @@ import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
-import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, replaceEditOffer, WHICH_HALF_QUESTION, answerToWhichHalf, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
+import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, replaceEditOffer, WHICH_HALF_QUESTION, answerToWhichHalf, pointedAtPart, pointsAtAPart, opsForSelection, ModelSelection, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
 
 dotenv.config();
 
@@ -3027,7 +3027,7 @@ function registerGeneratedModel(subject: string, filename: string): GeneratedMod
       .slice(0, unsaved.length - MAX_UNSAVED_MODELS);
     const pruneIds = new Set(toPrune.map(e => e.id));
     for (const old of toPrune) {
-      fs.rm(path.join(MODELS_DIR, old.filename), { force: true }, () => {});
+      removeViewerFile(old.filename);
     }
     saveModelsIndex(entries.filter(e => !pruneIds.has(e.id)));
   } else {
@@ -3205,7 +3205,7 @@ function replaceGeneratedModelFile(id: string, newAbsolutePath: string): Generat
   fs.renameSync(newAbsolutePath, path.join(MODELS_DIR, newFilename));
   entry.filename = newFilename;
   saveModelsIndex(entries);
-  fs.rm(path.join(MODELS_DIR, oldFilename), { force: true }, () => {});
+  removeViewerFile(oldFilename);
   return entry;
 }
 
@@ -3227,6 +3227,29 @@ function modelToolProblem(): string | null {
   return fs.existsSync(IMAGE_PYTHON)
     ? null
     : "Editing models needs the pictures and 3D setup, which isn't installed yet (see IMAGE_SETUP.md).";
+}
+
+// Beside each viewer file sits the list of parts the page lets you point at (see image23d/mesh_parts.py).
+const partsFileFor = (viewerFile: string) => path.join(MODELS_DIR, `${viewerFile}.parts.json`);
+function removeViewerFile(viewerFile: string, done: (err: NodeJS.ErrnoException | null) => void = () => {}) {
+  fs.rm(partsFileFor(viewerFile), { force: true }, () => {});
+  fs.rm(path.join(MODELS_DIR, viewerFile), { force: true }, done);
+}
+
+// What the user has picked in the viewer, in words ("round hole, 19.9 mm across, 8.3 mm long").
+function selectionLabel(entry: GeneratedModelEntry, sel?: ModelSelection): string | null {
+  if (!sel || sel.modelId !== entry.id) return null;
+  try {
+    const list = JSON.parse(fs.readFileSync(partsFileFor(entry.filename), "utf8"));
+    return (sel.scope === "piece" ? list.pieces : list.parts).find((p: any) => p.id === sel.id)?.label ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readSelection(raw: any): ModelSelection | undefined {
+  if (!raw || typeof raw.modelId !== "string" || (raw.scope !== "part" && raw.scope !== "piece") || !Number.isInteger(raw.id) || raw.id < 0) return undefined;
+  return { modelId: raw.modelId, scope: raw.scope, id: raw.id };
 }
 
 const newViewerName = () => `${Date.now()}-${randomBytes(3).toString("hex")}.glb`;
@@ -3280,6 +3303,7 @@ async function editModel(entry: GeneratedModelEntry, ops: ToolOp[], mode: "inpla
     const viewerName = newViewerName();
     fs.mkdirSync(MODELS_DIR, { recursive: true });
     fs.copyFileSync(view, path.join(MODELS_DIR, viewerName));
+    if (fs.existsSync(`${view}.parts.json`)) fs.copyFileSync(`${view}.parts.json`, partsFileFor(viewerName));
 
     const entries = loadModelsIndex();
     const stored = entries.find(e => e.id === entry.id);
@@ -3290,7 +3314,7 @@ async function editModel(entry: GeneratedModelEntry, ops: ToolOp[], mode: "inpla
       fs.copyFileSync(workMesh(entry.id), previousMesh(entry.id));
       fs.copyFileSync(input, workMesh(entry.id));
       dropPendingPrintFor(entry.id);
-      fs.rm(path.join(MODELS_DIR, stored.filename), { force: true }, () => {});
+      removeViewerFile(stored.filename);
       stored.filename = viewerName;
       stored.canUndo = true;
       stored.info = info;
@@ -3335,7 +3359,7 @@ async function undoModelEdit(entry: GeneratedModelEntry): Promise<boolean> {
   dropPendingPrintFor(entry.id);
   const oldView = entry.filename;
   updateModelEntry(entry.id, e => { e.filename = viewerName; e.canUndo = false; if (inspected.info) e.info = inspected.info; });
-  fs.rm(path.join(MODELS_DIR, oldView), { force: true }, () => {});
+  removeViewerFile(oldView);
   return true;
 }
 
@@ -3401,7 +3425,7 @@ async function sliceUploadedModel(entry: GeneratedModelEntry): Promise<ModelTurn
     let note = "";
     if (!info.watertight) {
       const fixed = temp("-fixed.ply");
-      const r = await modelTool(["op", source, fixed, temp("-fixed.glb"), "repair"]);
+      const r = await modelTool(["op", source, fixed, "-", "repair"]);
       if (r.ok) { source = fixed; note = " I closed some holes in a temporary copy to slice it; your model is unchanged."; }
     }
 
@@ -3413,7 +3437,7 @@ async function sliceUploadedModel(entry: GeneratedModelEntry): Promise<ModelTurn
     // Same last resort as generated models: rebuild it as a solid and try once more.
     if (!result.success && !result.doesNotFit && !result.knownCliBug) {
       const solid = temp("-solid.ply");
-      const rebuilt = await modelTool(["op", workMesh(entry.id), solid, temp("-solid.glb"), "rebuild"]);
+      const rebuilt = await modelTool(["op", workMesh(entry.id), solid, "-", "rebuild"]);
       if (rebuilt.ok) {
         const solidObj = temp("-solid.obj");
         if ((await modelTool(["export", solid, solidObj])).ok) {
@@ -3492,11 +3516,13 @@ function cannotEditReply(entry: GeneratedModelEntry, topic: "fit" | "other" = "o
 // What the general chat model is told when the user has a model of their own open in the viewer.
 // Without it that model guessed: "no 3D model is loaded", or "Want me to do that now?" about an
 // edit that only the edit tool can make.
-function openModelRule(entry: GeneratedModelEntry | null): string {
+function openModelRule(entry: GeneratedModelEntry | null, picked?: ModelSelection): string {
   if (!entry) return "";
+  const pickedLabel = selectionLabel(entry, picked);
+  const pick = pickedLabel ? `They have clicked one part of it in the viewer: ${pickedLabel}. Changes they ask for apply to that part, not the whole model. ` : "";
   const what = entry.looksLike ? ` (it looks like ${entry.looksLike})` : "";
   const size = entry.info ? `, ${sizeText(entry.info)}` : "";
-  return `The user has the 3D model "${entry.subject}"${what}${size} open in the viewer, so one is loaded. You cannot change it yourself: a separate tool does that and replies by itself when the user words a change plainly ("make it 10mm taller", "make it 10% bigger", "split it in half", "keep the top half", "repair it") — it did not run for this message. So never say you will resize, cut, scale or edit it, and never ask "want me to do that now?"; if they want a change, tell them to word it like those examples, and don't make up other wordings. It can only resize the whole model, cut, split, flip, rotate, repair, simplify, print or send it to Fusion: not reshape it, change an opening, or add holes, text or colours. \n\n`;
+  return `The user has the 3D model "${entry.subject}"${what}${size} open in the viewer, so one is loaded. ${pick}You cannot change it yourself: a separate tool does that and replies by itself when the user words a change plainly ("make it 10mm taller", "make it 10% bigger", "split it in half", "keep the top half", "repair it") — it did not run for this message. So never say you will resize, cut, scale or edit it, and never ask "want me to do that now?"; if they want a change, tell them to word it like those examples, and don't make up other wordings. It can only resize the whole model, cut, split, flip, rotate, repair, simplify, print or send it to Fusion: not reshape it, change an opening, or add holes, text or colours. \n\n`;
 }
 
 // Looks at a picture of the model and says what it is ("a ring"). Remembered on the model, so the
@@ -3578,7 +3604,7 @@ async function fitReply(entry: GeneratedModelEntry, target: string): Promise<str
 // "Which half should I keep?" was just asked about this model, so "bottom half" is the answer.
 let pendingHalfQuestion: { modelId: string; createdAt: number } | null = null;
 
-async function handleModelTurn(message: string, openModelId?: string | null): Promise<ModelTurnReply | null> {
+async function handleModelTurn(message: string, openModelId?: string | null, picked?: ModelSelection): Promise<ModelTurnReply | null> {
   let text = message.trim();
   if (pendingMeshEdit && Date.now() - pendingMeshEdit.createdAt > PENDING_MESH_EDIT_EXPIRY_MS) pendingMeshEdit = null;
 
@@ -3607,6 +3633,13 @@ async function handleModelTurn(message: string, openModelId?: string | null): Pr
   }
   pendingHalfQuestion = null;   // only the very next message answers it
 
+  // A part picked in the viewer (hover and click) makes "this wall" mean that part.
+  const selection = picked && picked.modelId === entry.id ? picked : undefined;
+  if (selection) {
+    const pointed = pointedAtPart(text);
+    if (pointed) { console.log(`[model] Read "${text}" as: "${pointed}" (a picked part)`); text = pointed; }
+  }
+
   if (/\bask\s+me\s+(?:each|every)\s+time\b|\bask\s+me\s+again\b|\bstop\s+remembering\b/i.test(text)) {
     updateModelEntry(entry.id, e => { delete e.editMode; });
     return { response: `Okay, I'll ask whether to edit "${entry.subject}" directly or make a copy next time.` };
@@ -3618,7 +3651,13 @@ async function handleModelTurn(message: string, openModelId?: string | null): Pr
     // and if it is the model but the wording still isn't something that can be done, say so honestly
     // instead of letting the general chat model claim no model is open.
     const asIt = await wordItAsIt(text, entry);
-    if (!asIt) return null;
+    if (!asIt) {
+      // "make this wall 10mm tall" with nothing picked: not the whole model, so ask which part.
+      if (!selection && pointsAtAPart(text) && fs.existsSync(partsFileFor(entry.filename))) {
+        return { response: "Which part do you mean? Hover over the model and click it (it lights up), then say it again. Double-click picks the whole model." };
+      }
+      return null;
+    }
     console.log(`[model] Read "${text}" as: "${asIt}"`);
     command = parseModelCommand(asIt);
     if (!command) return { response: cannotEditReply(entry, "other") };
@@ -3633,6 +3672,16 @@ async function handleModelTurn(message: string, openModelId?: string | null): Pr
   }
   const problem = modelToolProblem();
   if (problem) return { response: problem };
+
+  if (command.kind === "edit" && command.ops.some(o => o.name === "delete-part") && !selection) {
+    return { response: "Which part should I remove? Hover over the model and click it first (it lights up), then say \"delete this\". I won't delete the whole model." };
+  }
+  if (command.kind === "edit" && selection) {
+    const mapped = opsForSelection(command.ops, selection);
+    if ("problem" in mapped) return { response: mapped.problem };
+    command = { ...command, ops: mapped.ops };
+    console.log(`[model] Applying to a picked ${selection.scope}: ${selectionLabel(entry, selection) ?? "#" + selection.id}`);
+  }
 
   if (command.kind === "undo") {
     if (!(await undoModelEdit(entry))) return { response: `There's nothing to undo on "${entry.subject}".` };
@@ -4490,6 +4539,7 @@ app.post('/api/models/:id/save', (req, res) => {
   if (newFilename !== entry.filename) {
     try {
       fs.renameSync(path.join(MODELS_DIR, entry.filename), path.join(MODELS_DIR, newFilename));
+      if (fs.existsSync(partsFileFor(entry.filename))) fs.renameSync(partsFileFor(entry.filename), partsFileFor(newFilename));
       entry.filename = newFilename;
     } catch (err: any) {
       console.error("Failed to rename saved model file:", err.message);
@@ -4508,7 +4558,7 @@ app.delete('/api/models/:id', (req, res) => {
   const entries = loadModelsIndex();
   const entry = entries.find(e => e.id === req.params.id);
   if (!entry) return res.status(404).json({ success: false, error: "Model not found — it may already have been pruned or discarded." });
-  fs.rm(path.join(MODELS_DIR, entry.filename), { force: true }, (err) => {
+  removeViewerFile(entry.filename, (err) => {
     if (err) console.error("Failed to delete discarded model file:", entry.filename, err.message);
   });
   dropPendingPrintFor(entry.id);
@@ -4532,6 +4582,7 @@ app.post('/api/models/upload', express.raw({ type: '*/*', limit: '300mb' }), asy
   const cleanUp = () => {
     fs.rmSync(workFolder(id), { recursive: true, force: true });
     fs.rmSync(path.join(MODELS_DIR, viewerName), { force: true });
+    fs.rmSync(partsFileFor(viewerName), { force: true });
   };
   try {
     fs.mkdirSync(workFolder(id), { recursive: true });
@@ -5160,10 +5211,11 @@ app.post('/api/vision/live/:action', async (req, res) => {
 
 // API: Send chat prompt to the assistant
 app.post('/api/chat', async (req, res) => {
-  const { message: requestMessage, attachedImage, openModelId, currentDocumentId, channel } = req.body as {
+  const { message: requestMessage, attachedImage, openModelId, currentDocumentId, channel, pickedPart } = req.body as {
     message: string;
     attachedImage?: { base64: string; mimeType: string } | null;
     openModelId?: string | null;
+    pickedPart?: unknown;
     currentDocumentId?: string | null;
     channel?: "telegram";
   };
@@ -5293,7 +5345,8 @@ app.post('/api/chat', async (req, res) => {
   // repairing, undo, "edit it or make a copy?". Answered here, before intent
   // classification, because it only fires when such a model is open and the
   // wording is specific (see modelEdit.ts).
-  const modelTurn = await handleModelTurn(message, openModelId);
+  const picked = readSelection(pickedPart);
+  const modelTurn = await handleModelTurn(message, openModelId, picked);
   if (modelTurn) {
     requestInFlight = false;
     conversationHistory.push(`User${channelTag}: ${message}`);
@@ -6417,7 +6470,7 @@ app.post('/api/chat', async (req, res) => {
     // starting the mesh generation now" when nothing had started.
     `You can recognise people by their voice, and by their face while the camera is on: "learn my voice" makes you listen for about 20 seconds and learn it, and while the camera sees one person you keep learning their voice as they talk to you. So never say you can't recognise voices. You never say whose voices or faces you have learned except to the owner. It is a soft guard, not a lock: a recording or a photo could fool it. Learning their voice while the camera sees them stops only when the camera is off; there is no other switch or command for it, so never invent one.\n\n` +
 
-    openModelRule(openEditableModel(openModelId)) +
+    openModelRule(openEditableModel(openModelId), picked) +
     (has3DModel() ? "" : `You cannot make 3D models of real subjects: that part isn't installed, because the licence of the 3D model software doesn't allow it to be shipped with you (it has nothing to do with what is being modelled). Never offer to, whatever follows. `) +
     `You can generate pictures and make 3D models, but only through your own tools, which start by themselves when the user asks plainly ("generate a picture of X", "make a 3D model of X") — they didn't start for this message, and nothing you write here can start them. So never say you are making, generating or starting one. If the user seems to want one, ask instead, naming it: "Want me to make a 3D model of X?" — a yes will start it.\n\n` +
     // Seen live: "they're fixed by the platform", "I don't have visibility
