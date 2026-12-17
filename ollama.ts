@@ -27,7 +27,8 @@ export function keepAliveFor(model: string): { keep_alive?: string } {
   return residentModels.has(model) ? { keep_alive: RESIDENT_KEEP_ALIVE } : {};
 }
 
-export async function callOllamaModel(prompt: string, numPredict: number, model: string, timeoutMs = 60000, temperature = 0.3): Promise<string> {
+// `images` (raw base64, no data: prefix) is for the vision models.
+export async function callOllamaModel(prompt: string, numPredict: number, model: string, timeoutMs = 60000, temperature = 0.3, images?: string[]): Promise<string> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -38,6 +39,7 @@ export async function callOllamaModel(prompt: string, numPredict: number, model:
       body: JSON.stringify({
         model,
         prompt,
+        ...(images && images.length > 0 ? { images } : {}),
         stream: false,
         // Without this, some models (confirmed live: qwen3.5:4b) default to
         // "thinking" mode and put their real answer in a separate

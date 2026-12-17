@@ -1,7 +1,8 @@
 // Checks how messages about a model are read. No Noah, Ollama or Python needed:
 //   npx tsx scripts/modelcheck.ts
 import {
-  fitTargetOf, checkSizeAnswer, parseModelCommand, nextCopyName, safeModelName } from "../modelEdit";
+  fitTargetOf, checkSizeAnswer, parseModelCommand, nextCopyName, safeModelName,
+  modelWords, swapReferentForIt, cleanLook, isBodyTarget } from "../modelEdit";
 
 let failed = 0;
 function expect(message: string, want: string | null, copy?: boolean | null) {
@@ -147,6 +148,48 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
   eq("size: cm converted", checkSizeAnswer('{"found": true, "product": "Card", "values": [32.3, 14, 5.6], "unit": "cm"}', cm)?.dimsMm, [323, 140, 56]);
 }
 
+// "the ring": calling the open model by what it is
+{
+  const eq = (label: string, got: unknown, want: unknown) => {
+    if (JSON.stringify(got) !== JSON.stringify(want)) { console.log("FAIL ", label, "\n   want:", JSON.stringify(want), "\n   got: ", JSON.stringify(got)); failed++; }
+  };
+  const ringName = modelWords("Guardians_Of_Oa_s_Green_Lantern_Ring_-_MakerWorld_Upload");
+  const swap = (m: string, known = ringName) => { const r = swapReferentForIt(m, known); return r === null ? null : "swapped" in r ? r.swapped : "needsLook"; };
+  eq("name words: split on punctuation", ringName.has("ring") && ringName.has("lantern") && ringName.has("green"), true);
+  eq("name words: camel case", modelWords("PhoneStand").has("stand"), true);
+  eq("the user's first message", swap("can we make the ring fit the average man's ring finger"), "can we make it fit the average man's ring finger");
+  eq("the user's second message", swap("no i want you to edit this ring to fit the average man's ring"), "no i want you to edit it to fit the average man's ring");
+  eq("only the first mention is swapped", swap("make the ring bigger than the ring on the left"), "make it bigger than the ring on the left");
+  eq("longer phrase", swap("edit the green lantern ring to be smaller"), "edit it to be smaller");
+  eq("plural name word", swap("make the rings bigger"), "make it bigger");
+  eq("synonym: 'a rectangular block' answers to 'the box'", swap("make the box 10mm taller", modelWords("part", "a rectangular block")), "make it 10mm taller");
+  eq("synonym: a ring answers to 'the band'", swap("edit the band to be thinner", modelWords("part", "a ring")), "edit it to be thinner");
+  eq("synonym: doesn't make everything match", swap("make the toaster bigger", modelWords("part", "a rectangular block")), "needsLook");
+  eq("not edit wording: left alone", swap("what colour is the ring"), null);
+  eq("no noun to point at: left alone", swap("make it bigger"), null);
+  eq("different noun, name can't say: look at it", swap("make the bracket thicker"), "needsLook");
+  eq("different noun but the picture says so", swap("make the bracket thicker", modelWords("Part_1", "a metal bracket")), "make it thicker");
+  eq("positional words aren't nouns", swap("cut the top half off"), null);
+  eq("size words aren't nouns", swap("change the size"), null);
+  eq("swapped wording is understood: fit", parseModelCommand("make it fit the average man's ring finger")?.kind, "cannot");
+  eq("swapped wording is understood: fit topic", parseModelCommand("make it fit the average man's ring finger")?.topic, "fit");
+  eq("fit: edit it to fit", parseModelCommand("no i want you to edit it to fit the average man's ring")?.topic, "fit");
+  eq("fit: edit it to fit: target", parseModelCommand("no i want you to edit it to fit the average man's ring")?.target, "average man's ring");
+  eq("fit: modify it so it fits", parseModelCommand("modify it so it fits a wrist")?.kind, "cannot");
+  eq("swapped wording is understood: print", parseModelCommand("print it")?.kind, "print");
+  expect("make it 15% bigger", "scale-factor:factor=1.15");
+
+  eq("look: plain", cleanLook("a ring"), "a ring");
+  eq("look: sentence", cleanLook('This is "a ring on a stand".'), "a ring on a stand");
+  eq("look: first line only", cleanLook("a phone stand\n\nIt has a slot for..."), "a phone stand");
+  eq("look: empty", cleanLook("   "), "");
+  eq("look: too long", cleanLook("x".repeat(200)), "");
+
+  eq("body: finger", isBodyTarget("average man's ring finger"), true);
+  eq("body: wrist", isBodyTarget("my wrist"), true);
+  eq("body: a product", isBodyTarget("rtx 3060ti x trio"), false);
+  eq("body: a raspberry pi", isBodyTarget("raspberry pi 5"), false);
+}
 
 console.log(failed === 0 ? "all model wording checks passed" : `${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

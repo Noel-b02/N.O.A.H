@@ -307,6 +307,106 @@ export function fitTargetOf(message: string): string | undefined {
   return target;
 }
 
+// ---------- "the ring": telling which thing in the message is the open model ----------
+
+// People call the open model by what it is ("make the ring fit...", "edit this bracket"),
+// not "it". The words it can be called come from its name and, when that doesn't say, from
+// a picture of it (see lookPrompt). A message only counts as being about the model when it
+// is worded like an edit AND points at a noun that really is the model.
+
+const EDIT_WORDING = /\b(?:make|edit|change|modify|alter|adjust|adapt|resize|scale|shrink|enlarge|stretch|widen|lengthen|shorten|trim|cut|split|slice|fit|fix|repair|rotate|flip|mirror|print|sort\s+out|work\s+on|update)\b/i;
+const NOT_A_NOUN = new Set(["thing", "stuff", "one", "way", "same", "other", "next", "last", "first", "whole", "entire", "rest", "top", "bottom", "left", "right", "front", "back", "side", "half", "middle", "inside", "outside", "end", "part", "parts", "piece", "pieces", "average", "size", "sizes"]);
+
+function singular(word: string): string { return word.replace(/(?:es|s)$/, ""); }
+
+// Everyday words for the same kind of thing: a picture might be described as "a rectangular block"
+// by someone who calls it "the box".
+const SAME_THING = [
+  ["box", "block", "cube", "cuboid", "brick", "slab", "rectangle", "rectangular"],
+  ["ring", "band", "hoop", "loop"],
+  ["stand", "holder", "mount", "bracket", "support", "rack", "cradle", "dock"],
+  ["case", "enclosure", "housing", "shell", "cover", "lid", "casing"],
+  ["cup", "mug", "tumbler", "beaker"],
+  ["vase", "pot", "planter", "jar", "container"],
+  ["figure", "figurine", "statue", "sculpture", "bust", "miniature", "toy"],
+  ["plate", "tray", "dish", "board"],
+  ["gear", "cog", "sprocket"],
+  ["hook", "hanger", "clip", "clamp"],
+].map(g => new Set(g.map(singular)));
+
+// The words the open model can be called, from its name and what it looks like.
+export function modelWords(...sources: (string | undefined)[]): Set<string> {
+  const words = new Set<string>();
+  for (const src of sources) {
+    if (!src) continue;
+    for (const w of src.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/)) {
+      if (w.length >= 3 && !NOT_A_NOUN.has(w)) words.add(singular(w));
+    }
+  }
+  for (const w of [...words]) for (const group of SAME_THING) if (group.has(w)) for (const other of group) words.add(other);
+  return words;
+}
+
+export interface Referent { start: number; end: number; noun: string; first: boolean; }
+
+// Every "this/the/that/my + noun" in the message, left to right. A phrase may run to three words
+// ("the green lantern ring"), so each article gives up to three candidates, one ending at each word;
+// `first` marks the one-word candidate, the word straight after the article.
+export function referentsIn(message: string): Referent[] {
+  const found: Referent[] = [];
+  const article = /\b(?:this|that|the|my)\s+/gi;
+  let a: RegExpExecArray | null;
+  while ((a = article.exec(message))) {
+    const from = a.index;
+    let offset = a.index + a[0].length, tail = message.slice(offset), m: RegExpExecArray | null;
+    for (let n = 1; n <= 3 && (m = /^([a-z][a-z'-]*)(\s+|$)/i.exec(tail)); n++) {
+      const noun = m[1].replace(/'s$/i, "").toLowerCase();
+      if (noun.length >= 3 && !NOT_A_NOUN.has(noun)) found.push({ start: from, end: offset + m[1].length, noun, first: n === 1 });
+      offset += m[0].length; tail = tail.slice(m[0].length);
+    }
+  }
+  return found;
+}
+
+export type ReferentCheck = { swapped: string } | { needsLook: true } | null;
+
+// "make the ring fit a finger" -> "make it fit a finger", when "ring" is a word the model answers to.
+// needsLook: the message is worded like an edit and points at some noun, but the model's name doesn't
+// say whether that's it, so it's worth looking at a picture of the model to find out.
+export function swapReferentForIt(message: string, known: Set<string>): ReferentCheck {
+  if (!EDIT_WORDING.test(message)) return null;
+  const refs = referentsIn(message);
+  if (refs.length === 0) return null;
+  const hits = refs.filter(r => known.has(singular(r.noun)));
+  if (hits.length > 0) {
+    const firstAt = Math.min(...hits.map(r => r.start));
+    const hit = hits.filter(r => r.start === firstAt).sort((x, y) => y.end - x.end)[0];   // longest phrase ending at a known word
+    return { swapped: message.slice(0, hit.start) + "it" + message.slice(hit.end) };
+  }
+  return refs.some(r => r.first) ? { needsLook: true } : null;
+}
+
+export function lookPrompt(fileName?: string): string {
+  const named = fileName ? ` The file is called "${fileName}".` : "";
+  return `These are renders of one 3D model file. The left picture is the whole file; the right one is its biggest single part, close up (or the whole file from above).
+What is this model?${named} Reply with only a short noun phrase of under 10 words, such as "a ring" or "a phone stand". If the file holds several parts laid out on a flat plate, name the main part.`;
+}
+
+// The small vision model's answer, tidied into a short noun phrase ("" if it isn't usable).
+export function cleanLook(raw: string): string {
+  let t = (raw ?? "").split("\n").map(l => l.trim()).find(l => l.length > 0) ?? "";
+  const trim = (x: string) => x.replace(/^["'`*\s]+|["'`*\s.]+$/g, "");
+  t = trim(t).replace(/^(?:this|it)\s+(?:is|looks\s+like)\s+/i, "").replace(/^(?:the\s+)?model\s+is\s+/i, "");
+  t = trim(t);
+  return t.length >= 2 && t.length <= 80 ? t : "";
+}
+
+// "make this fit an average man's ring finger": a person's body, not a product with a stated size,
+// and what decides the fit is an opening the tool can't measure or change.
+export function isBodyTarget(target: string): boolean {
+  return /\b(?:fingers?|thumbs?|hands?|wrists?|arms?|heads?|necks?|foot|feet|toes?|ankles?|waists?|legs?|hips?|ears?|nose|body|wearer|person|man|woman|men|women|kid|child|adult)(?:'s)?\b/i.test(target);
+}
+
 // ---------- looking up the size of the thing it has to fit ----------
 
 export interface SearchSnippet { title: string; description: string; url: string; }
@@ -358,7 +458,7 @@ export function checkSizeAnswer(raw: string, results: SearchSnippet[]): ObjectSi
 // wording that is clearly about the model, so ordinary chat is left alone.
 function asksForSomethingBeyondEditing(m: string): ModelCommand | null {
   const cannot = (topic: "fit" | "other", target?: string): ModelCommand => ({ kind: "cannot", ops: [], copy: null, unclear: [], topic, ...(target ? { target } : {}) });
-  if (new RegExp(String.raw`\b(?:make|get|have|let)\s+${REF}\s+(?:to\s+)?fit\b|\b(?:adapt|adjust)\s+${REF}\s+(?:to|so\s+(?:it|that))\s+(?:fit|work)`).test(m)) return cannot("fit", fitTargetOf(m));
+  if (new RegExp(String.raw`\b(?:make|get|have|let)\s+${REF}\s+(?:to\s+)?fit\b|\b(?:adapt|adjust|edit|modify|change|alter|resize|scale|tweak)\s+${REF}\s+(?:to|so\s+(?:it|that))\s+(?:fit|work)`).test(m)) return cannot("fit", fitTargetOf(m));
   if (
     new RegExp(String.raw`\b(?:turn|convert|change|reshape|redesign|morph|transform|rework|remodel)\s+${REF}\s+into\b`).test(m) ||
     /\b(?:edit|modify|change|adapt|alter|rework|redo)\s+(?:this|the)\s+(?:file|model|part|mesh|stl)\s+(?:so|to|into)\b/.test(m) ||

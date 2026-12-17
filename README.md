@@ -86,7 +86,12 @@ to a third-party API by default.
   last direct edit, and the viewer has Download buttons (STL/OBJ/PLY) and
   "send it to Fusion". Say "print it" and Noah checks it fits your printer's
   plate, slices it with Bambu Studio and, when you reply "print", hands it to
-  Bambu Connect (see `PRINTER_SETUP.md`). Files are read as millimetres, and 3MF
+  Bambu Connect (see `PRINTER_SETUP.md`). You can call the model by what it is
+  ("make the ring fit...", "edit this bracket") as well as "it": Noah matches
+  the word against the file name, and if that doesn't say, looks at a picture
+  of the model once (the vision model) and remembers what it saw. He can't
+  change an opening to suit a finger or a part — only resize the whole model —
+  and says so. Files are read as millimetres, and 3MF
   opens too. The mesh work lives in `image23d/model_tool.py`;
   the wording rules in `modelEdit.ts` (checked by `npx tsx scripts/modelcheck.ts`).
 - **Self-modification**: Noah can propose changes to its own source code,
