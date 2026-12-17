@@ -19,3 +19,4 @@ networkx
 scikit-image
 fast-simplification
 manifold3d
+lxml
