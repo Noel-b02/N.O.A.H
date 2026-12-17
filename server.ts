@@ -16,6 +16,7 @@ import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
+import { runModelTool, parseModelCommand, describeModel, sizeText, safeModelName, nextCopyName, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
 
 dotenv.config();
 
@@ -2948,6 +2949,12 @@ interface GeneratedModelEntry {
   filename: string;
   createdAt: string;
   saved: boolean;
+  // Models the user brought in, and edited copies of them (see "Models the user
+  // brings in" below). Their real mesh is uploaded-models/<id>/work.ply.
+  editable?: boolean;
+  editMode?: "inplace" | "copy"; // the answer to "edit this one or make a copy?", once given
+  canUndo?: boolean;
+  info?: MeshInfo;
 }
 
 function loadModelsIndex(): GeneratedModelEntry[] {
@@ -3173,6 +3180,238 @@ function replaceGeneratedModelFile(id: string, newAbsolutePath: string): Generat
   saveModelsIndex(entries);
   fs.rm(path.join(MODELS_DIR, oldFilename), { force: true }, () => {});
   return entry;
+}
+
+// ---------- Models the user brings in ----------
+// A model dropped into Noah is kept as a "work mesh" (uploaded-models/<id>/work.ply,
+// millimetres, Z up) and edited there; the .glb in generated-models is only the
+// viewer's copy of it. Noah keeps his own copy of the file, so the original in
+// Downloads is never touched. Editing, repairing and cutting live in
+// image23d/model_tool.py; wording rules in modelEdit.ts.
+
+const UPLOADED_MODELS_DIR = path.join(__dirname, "uploaded-models");
+const workFolder = (id: string) => path.join(UPLOADED_MODELS_DIR, id);
+const workMesh = (id: string) => path.join(workFolder(id), "work.ply");
+const previousMesh = (id: string) => path.join(workFolder(id), "previous.ply");
+
+const modelTool = (args: string[]) => runModelTool(IMAGE_PYTHON, IMAGE23D_DIR, args);
+
+function modelToolProblem(): string | null {
+  return fs.existsSync(IMAGE_PYTHON)
+    ? null
+    : "Editing models needs the pictures and 3D setup, which isn't installed yet (see IMAGE_SETUP.md).";
+}
+
+const newViewerName = () => `${Date.now()}-${randomBytes(3).toString("hex")}.glb`;
+const toolArgs = (params: Record<string, string | number>) => Object.entries(params).map(([k, v]) => `${k}=${v}`);
+const viewerUrl = (entry: GeneratedModelEntry) => `/generated-models/${entry.filename}`;
+
+// The open model, if it's one the user brought in (the only kind edited this way).
+function openEditableModel(id?: string | null): GeneratedModelEntry | null {
+  if (!id) return null;
+  const entry = loadModelsIndex().find(e => e.id === id);
+  return entry && entry.editable && fs.existsSync(workMesh(entry.id)) ? entry : null;
+}
+
+function updateModelEntry(id: string, change: (e: GeneratedModelEntry) => void): GeneratedModelEntry | null {
+  const entries = loadModelsIndex();
+  const entry = entries.find(e => e.id === id);
+  if (!entry) return null;
+  change(entry);
+  saveModelsIndex(entries);
+  return entry;
+}
+
+type ModelEditResult = { ok: true; entry: GeneratedModelEntry; text: string } | { ok: false; text: string };
+
+// Runs the edits one after another on scratch files and only then commits, so a
+// step that fails leaves the model exactly as it was. "inplace" replaces the
+// model's mesh (keeping one step to undo); "copy" leaves it alone and saves the
+// result as a new model.
+async function editModel(entry: GeneratedModelEntry, ops: ToolOp[], mode: "inplace" | "copy"): Promise<ModelEditResult> {
+  const scratch = path.join(workFolder(entry.id), "scratch");
+  try {
+    fs.rmSync(scratch, { recursive: true, force: true });
+    fs.mkdirSync(scratch, { recursive: true });
+    const view = path.join(scratch, "view.glb");
+    const notes: string[] = [];
+    let input = workMesh(entry.id);
+    let info: MeshInfo | undefined;
+
+    for (let i = 0; i < ops.length; i++) {
+      const out = path.join(scratch, `step${i}.ply`);
+      const r = await modelTool(["op", input, out, view, ops[i].name, ...toolArgs(ops[i].params)]);
+      if (!r.ok || !r.info) {
+        const which = ops.length > 1 ? ` (step ${i + 1} of ${ops.length})` : "";
+        return { ok: false, text: `I couldn't do that${which}: ${(r.error ?? "the mesh tool failed").replace(/\.$/, "")}. Nothing was changed.` };
+      }
+      notes.push(r.note ?? ops[i].say);
+      info = r.info;
+      input = out;
+    }
+
+    const viewerName = newViewerName();
+    fs.mkdirSync(MODELS_DIR, { recursive: true });
+    fs.copyFileSync(view, path.join(MODELS_DIR, viewerName));
+
+    const entries = loadModelsIndex();
+    const stored = entries.find(e => e.id === entry.id);
+    if (!stored) return { ok: false, text: "That model has been discarded, so there's nothing to edit." };
+
+    let result: GeneratedModelEntry;
+    if (mode === "inplace") {
+      fs.copyFileSync(workMesh(entry.id), previousMesh(entry.id));
+      fs.copyFileSync(input, workMesh(entry.id));
+      fs.rm(path.join(MODELS_DIR, stored.filename), { force: true }, () => {});
+      stored.filename = viewerName;
+      stored.canUndo = true;
+      stored.info = info;
+      result = stored;
+    } else {
+      const id = randomUUID();
+      fs.mkdirSync(workFolder(id), { recursive: true });
+      fs.copyFileSync(input, workMesh(id));
+      let copyName = nextCopyName(stored.subject);
+      while (entries.some(e => e.subject === copyName)) copyName = nextCopyName(copyName);
+      result = {
+        id, subject: copyName, filename: viewerName, createdAt: new Date().toISOString(),
+        saved: true, editable: true, editMode: "inplace", canUndo: false, info,
+      };
+      entries.push(result);
+    }
+    saveModelsIndex(entries);
+
+    let text = `Done: ${notes.join("; ")}. It's now ${sizeText(info!)}.`;
+    text += mode === "inplace"
+      ? ` Say "undo" to put it back.`
+      : ` Saved as "${result.subject}", and "${stored.subject}" is untouched. I'll keep editing this copy.`;
+    return { ok: true, entry: result, text };
+  } catch (err: any) {
+    console.error("Model edit failed:", err);
+    return { ok: false, text: `I couldn't do that: ${err.message}. Nothing was changed.` };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+// Puts back the mesh from before the last in-place edit.
+async function undoModelEdit(entry: GeneratedModelEntry): Promise<boolean> {
+  if (!entry.canUndo || !fs.existsSync(previousMesh(entry.id))) return false;
+  const viewerName = newViewerName();
+  fs.mkdirSync(MODELS_DIR, { recursive: true });
+  const view = await modelTool(["view", previousMesh(entry.id), path.join(MODELS_DIR, viewerName)]);
+  const inspected = view.ok ? await modelTool(["inspect", previousMesh(entry.id)]) : view;
+  if (!view.ok) return false;
+  fs.copyFileSync(previousMesh(entry.id), workMesh(entry.id));
+  fs.rmSync(previousMesh(entry.id), { force: true });
+  const oldView = entry.filename;
+  updateModelEntry(entry.id, e => { e.filename = viewerName; e.canUndo = false; if (inspected.info) e.info = inspected.info; });
+  fs.rm(path.join(MODELS_DIR, oldView), { force: true }, () => {});
+  return true;
+}
+
+// What a chat turn about a model hands back to the page.
+interface ModelTurnReply {
+  response: string;
+  modelId?: string;
+  modelUrl?: string;
+  modelSubject?: string;
+  openModel?: boolean;      // the page should show (or refresh) this model in its viewer
+  downloadUrl?: string;     // the page should save this file
+}
+
+const showModel = (entry: GeneratedModelEntry): Pick<ModelTurnReply, "modelId" | "modelUrl" | "modelSubject" | "openModel"> =>
+  ({ modelId: entry.id, modelUrl: viewerUrl(entry), modelSubject: entry.subject, openModel: true });
+
+// Noah asked "edit this one, or make a copy?" and is waiting for the answer.
+let pendingMeshEdit: { modelId: string; ops: ToolOp[]; createdAt: number } | null = null;
+const PENDING_MESH_EDIT_EXPIRY_MS = 10 * 60 * 1000;
+const EDIT_DIRECTLY_ANSWER = /^\s*(?:(?:just\s+)?edit(?:\s+(?:it|this|that|the\s+(?:original|model)))?(?:\s+directly)?|(?:just\s+)?change\s+it(?:\s+directly)?|in\s+place|directly|overwrite(?:\s+it)?|replace\s+it|the\s+original|this\s+one)\s*[.!]?\s*$/i;
+const MAKE_COPY_ANSWER = /^\s*(?:(?:make|save)\s+(?:a|an(?:\s+edited)?)\s+copy|copy(?:\s+it)?|a\s+copy|(?:save\s+it\s+)?as\s+a\s+copy|keep\s+(?:the|my)\s+original|(?:a\s+)?new\s+(?:copy|version)|edited\s+copy)\s*[.!]?\s*$/i;
+const NEVER_MIND_ANSWER = /^\s*(?:no|cancel|never\s*mind|forget\s+it|skip|stop)\s*[.!]?\s*$/i;
+
+async function runEditTurn(entry: GeneratedModelEntry, ops: ToolOp[], mode: "inplace" | "copy", unclear: string[] = []): Promise<ModelTurnReply> {
+  const result = await editModel(entry, ops, mode);
+  if (!result.ok) return { response: result.text };
+  const missed = unclear.length ? ` I didn't do this part because I didn't understand it: "${unclear.join('", "')}".` : "";
+  return { response: result.text + missed, ...showModel(result.entry) };
+}
+
+// Everything said about a model the user has open in the viewer. Returns null
+// when the message isn't about it, so normal chat carries on.
+async function handleModelTurn(message: string, openModelId?: string | null): Promise<ModelTurnReply | null> {
+  const text = message.trim();
+  if (pendingMeshEdit && Date.now() - pendingMeshEdit.createdAt > PENDING_MESH_EDIT_EXPIRY_MS) pendingMeshEdit = null;
+
+  if (pendingMeshEdit) {
+    const pending = pendingMeshEdit;
+    const waiting = loadModelsIndex().find(e => e.id === pending.modelId);
+    if (!waiting || !fs.existsSync(workMesh(waiting.id))) {
+      pendingMeshEdit = null;
+    } else if (NEVER_MIND_ANSWER.test(text)) {
+      pendingMeshEdit = null;
+      return { response: "Okay, I've left it as it is." };
+    } else if (EDIT_DIRECTLY_ANSWER.test(text) || MAKE_COPY_ANSWER.test(text)) {
+      pendingMeshEdit = null;
+      const mode = EDIT_DIRECTLY_ANSWER.test(text) ? "inplace" : "copy";
+      const entry = updateModelEntry(waiting.id, e => { e.editMode = mode; }) ?? waiting;
+      return await runEditTurn(entry, pending.ops, mode);
+    }
+  }
+
+  const entry = openEditableModel(openModelId);
+  if (!entry) return null;
+
+  if (/\bask\s+me\s+(?:each|every)\s+time\b|\bask\s+me\s+again\b|\bstop\s+remembering\b/i.test(text)) {
+    updateModelEntry(entry.id, e => { delete e.editMode; });
+    return { response: `Okay, I'll ask whether to edit "${entry.subject}" directly or make a copy next time.` };
+  }
+
+  const command = parseModelCommand(text);
+  if (!command) return null;
+  const problem = modelToolProblem();
+  if (problem) return { response: problem };
+
+  if (command.kind === "undo") {
+    if (!(await undoModelEdit(entry))) return { response: `There's nothing to undo on "${entry.subject}".` };
+    const back = loadModelsIndex().find(e => e.id === entry.id)!;
+    return { response: `Undone. "${back.subject}" is back to ${back.info ? sizeText(back.info) : "how it was"}.`, ...showModel(back) };
+  }
+
+  if (command.kind === "info") {
+    const r = await modelTool(["inspect", workMesh(entry.id)]);
+    if (!r.ok || !r.info) return { response: `I couldn't read that model: ${r.error ?? "unknown error"}` };
+    let hint = "";
+    if (!r.info.watertight) hint = ' Say "repair it" to close the holes.';
+    else if (r.info.pieces > 1) hint = " It's made of separate pieces, so check that's what you expect.";
+    return { response: `"${entry.subject}" is ${describeModel(r.info)}.${hint}` };
+  }
+
+  if (command.kind === "download") {
+    const format = command.format ?? "stl";
+    return { response: `Here's "${entry.subject}" as ${format.toUpperCase()} (in millimetres).`, downloadUrl: `/api/models/${entry.id}/export?format=${format}` };
+  }
+
+  if (command.kind === "fusion") {
+    fs.mkdirSync(IMAGE23D_TMP_DIR, { recursive: true });
+    const forFusion = path.join(IMAGE23D_TMP_DIR, `${entry.id}-fusion.stl`);
+    // Fusion reads imported meshes as centimetres; the model is in millimetres.
+    const exported = await modelTool(["export", workMesh(entry.id), forFusion, "scale=0.1"]);
+    if (!exported.ok) return { response: `I couldn't prepare it for Fusion: ${exported.error ?? "unknown error"}` };
+    const sent = await importMeshToFusion(forFusion);
+    fs.rm(forFusion, { force: true }, () => {});
+    return { response: sent.success ? `Sent "${entry.subject}" to Fusion 360.` : `Fusion didn't take it: ${sent.error ?? "unknown error"}` };
+  }
+
+  // An edit. Which way: said in the message, else remembered for this model, else ask.
+  const mode = command.copy === true ? "copy" : command.copy === false ? "inplace" : entry.editMode;
+  if (!mode) {
+    pendingMeshEdit = { modelId: entry.id, ops: command.ops, createdAt: Date.now() };
+    return {
+      response: `Edit "${entry.subject}" directly, or keep it and make an edited copy? Reply "edit it" or "copy". I'll remember what you pick for this model.`,
+    };
+  }
+  return await runEditTurn(entry, command.ops, mode, command.unclear);
 }
 
 // SearXNG's image category, used to find a reference photo for a named
@@ -3956,7 +4195,10 @@ app.get('/api/models/overview', async (_, res) => {
 app.get('/api/models/:id', (req, res) => {
   const entry = loadModelsIndex().find(e => e.id === req.params.id);
   if (!entry) return res.status(404).json({ success: false, error: "Model not found — it may already have been pruned or discarded." });
-  res.json({ success: true, id: entry.id, subject: entry.subject, url: `/generated-models/${entry.filename}`, saved: entry.saved });
+  res.json({
+    success: true, id: entry.id, subject: entry.subject, url: `/generated-models/${entry.filename}`, saved: entry.saved,
+    editable: !!entry.editable, canUndo: !!entry.canUndo, size: entry.info ? sizeText(entry.info) : null
+  });
 });
 
 // API: exempts a generated model from the MAX_UNSAVED_MODELS rotation —
@@ -4005,7 +4247,78 @@ app.delete('/api/models/:id', (req, res) => {
   fs.rm(path.join(MODELS_DIR, entry.filename), { force: true }, (err) => {
     if (err) console.error("Failed to delete discarded model file:", entry.filename, err.message);
   });
+  if (entry.editable) fs.rm(workFolder(entry.id), { recursive: true, force: true }, () => {});
   saveModelsIndex(entries.filter(e => e.id !== req.params.id));
+  res.json({ success: true });
+});
+
+// API: a 3D model the user brings in (STL, OBJ, GLB, PLY...). The body is the raw
+// file; the name comes in the query. Noah keeps his own copy, converts it for the
+// viewer and checks it, and from then on it can be edited in chat.
+app.post('/api/models/upload', express.raw({ type: '*/*', limit: '300mb' }), async (req, res) => {
+  const named = safeModelName(String(req.query.name ?? ""));
+  if (!named) return res.status(400).json({ error: `I can open ${MODEL_EXTENSIONS.join(", ")} files.` });
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) return res.status(400).json({ error: "That file is empty." });
+  const problem = modelToolProblem();
+  if (problem) return res.status(503).json({ error: problem });
+
+  const id = randomUUID();
+  const viewerName = newViewerName();
+  const cleanUp = () => {
+    fs.rmSync(workFolder(id), { recursive: true, force: true });
+    fs.rmSync(path.join(MODELS_DIR, viewerName), { force: true });
+  };
+  try {
+    fs.mkdirSync(workFolder(id), { recursive: true });
+    fs.mkdirSync(MODELS_DIR, { recursive: true });
+    const original = path.join(workFolder(id), `original${named.ext}`);
+    fs.writeFileSync(original, req.body);
+
+    const r = await modelTool(["import", original, workMesh(id), path.join(MODELS_DIR, viewerName)]);
+    if (!r.ok || !r.info) {
+      cleanUp();
+      const why = /lxml/.test(r.error ?? "")
+        ? "3MF files need one more Python package (lxml) that isn't installed yet."
+        : (r.error ?? "I couldn't read that file.");
+      return res.status(422).json({ error: why });
+    }
+
+    const entry: GeneratedModelEntry = {
+      id, subject: named.base, filename: viewerName, createdAt: new Date().toISOString(),
+      saved: true, editable: true, canUndo: false, info: r.info,
+    };
+    const entries = loadModelsIndex();
+    entries.push(entry);
+    saveModelsIndex(entries);
+    res.json({ success: true, id, url: viewerUrl(entry), subject: entry.subject, description: describeModel(r.info), size: sizeText(r.info) });
+  } catch (err: any) {
+    console.error("Model upload failed:", err);
+    cleanUp();
+    res.status(500).json({ error: `Couldn't load that model: ${err.message}` });
+  }
+});
+
+// API: the model as a file for the slicer or another program, in its own units
+// (millimetres). Only models the user brought in, whose real mesh Noah keeps.
+app.get('/api/models/:id/export', async (req, res) => {
+  const entry = loadModelsIndex().find(e => e.id === req.params.id);
+  if (!entry || !entry.editable || !fs.existsSync(workMesh(entry.id))) {
+    return res.status(404).json({ error: "Model not found, or it isn't one you brought in." });
+  }
+  const format = String(req.query.format ?? "stl").toLowerCase();
+  if (!["stl", "obj", "ply", "glb"].includes(format)) return res.status(400).json({ error: "Formats: stl, obj, ply, glb." });
+  fs.mkdirSync(IMAGE23D_TMP_DIR, { recursive: true });
+  const out = path.join(IMAGE23D_TMP_DIR, `${entry.id}-export.${format}`);
+  const r = await modelTool(["export", workMesh(entry.id), out]);
+  if (!r.ok) return res.status(500).json({ error: r.error ?? "Couldn't export that model." });
+  res.download(out, `${slugify(entry.subject)}.${format}`, () => fs.rm(out, { force: true }, () => {}));
+});
+
+// API: puts back the model from before its last edit (the viewer's UNDO button).
+app.post('/api/models/:id/undo', async (req, res) => {
+  const entry = loadModelsIndex().find(e => e.id === req.params.id);
+  if (!entry || !entry.editable) return res.status(404).json({ error: "Model not found." });
+  if (!(await undoModelEdit(entry))) return res.status(409).json({ error: "There's nothing to undo on this model." });
   res.json({ success: true });
 });
 
@@ -4707,6 +5020,20 @@ app.post('/api/chat', async (req, res) => {
     }
     // Anything else falls through to normal routing below — a pending
     // print survives unrelated small talk rather than being force-consumed.
+  }
+
+  // A model the user brought in and has open in the viewer: sizing, cutting,
+  // repairing, undo, "edit it or make a copy?". Answered here, before intent
+  // classification, because it only fires when such a model is open and the
+  // wording is specific (see modelEdit.ts).
+  const modelTurn = await handleModelTurn(message, openModelId);
+  if (modelTurn) {
+    requestInFlight = false;
+    conversationHistory.push(`User${channelTag}: ${message}`);
+    conversationHistory.push(`Assistant: ${modelTurn.response}`);
+    saveHistory();
+    const { response, ...rest } = modelTurn;
+    return res.json({ response, hasProposedChanges: false, ...rest });
   }
 
   // --- Who just spoke? ---

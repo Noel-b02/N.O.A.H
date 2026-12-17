@@ -77,6 +77,16 @@ to a third-party API by default.
   Bambu Studio, and sent to a Bambu Lab printer over the local network —
   Noah asks for explicit confirmation before anything actually prints. See
   `PRINTER_SETUP.md`.
+- **Editing your own 3D models**: drop an STL, OBJ, GLB or PLY file onto the
+  chat (or use the 🧊 button) and tell Noah what to change — "make it 10mm
+  taller", "cut it in half", "remove the top 5mm", "repair it". Noah works on
+  his own copy, so the file you picked is never touched. The first time you
+  edit a model he asks whether to edit it directly or keep it and save an
+  edited copy, and remembers the answer for that model. "Undo" takes back the
+  last direct edit, and the viewer has Download buttons (STL/OBJ/PLY) and
+  "send it to Fusion". Files are read as millimetres. 3MF needs one extra
+  Python package (`lxml`). The mesh work lives in `image23d/model_tool.py`;
+  the wording rules in `modelEdit.ts` (checked by `npx tsx scripts/modelcheck.ts`).
 - **Self-modification**: Noah can propose changes to its own source code,
   staged as a draft git branch/commit for you to review and approve or
   discard before anything touches `master`.

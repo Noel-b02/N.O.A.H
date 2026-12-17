@@ -1,0 +1,428 @@
+"""Mesh tool for models the user brings to Noah (STL, OBJ, 3MF, GLB, PLY).
+
+One script, a few sub-commands, each printing one line of JSON on stdout:
+
+  import  <source> <work.ply> <view.glb>
+  inspect <work.ply>
+  op      <in.ply> <out.ply> <view.glb> <operation> [key=value ...]
+  view    <work.ply> <view.glb>
+  export  <work.ply> <out.stl|obj|3mf|ply|glb> [scale=<factor>]
+
+The "work" mesh is the source of truth: a PLY in the model's own coordinates,
+treated as millimetres with Z up (what STL files and slicers use). The .glb is
+only for the viewer, so it is turned Y-up and scaled to metres.
+
+Nothing here overwrites its input. A failed step leaves the old files alone.
+"""
+import json
+import os
+import sys
+
+import numpy as np
+import trimesh
+
+AXES = {"x": 0, "y": 1, "z": 2}
+REBUILD_RESOLUTION = 200   # voxels along the longest side when rebuilding a solid
+
+
+class ToolError(Exception):
+    pass
+
+
+def load_any(path):
+    """Loads a mesh file as one Trimesh, however the file is organised."""
+    loaded = trimesh.load(path)
+    if isinstance(loaded, trimesh.Scene):
+        loaded = loaded.to_geometry() if hasattr(loaded, "to_geometry") else loaded.dump(concatenate=True)
+    if not isinstance(loaded, trimesh.Trimesh) or len(loaded.faces) == 0:
+        raise ToolError("That file doesn't contain a 3D mesh I can read.")
+    return loaded
+
+
+def clean(mesh):
+    """Merges duplicate vertices and drops empty triangles, the usual STL clean-up."""
+    mesh = mesh.copy()
+    before = len(mesh.faces)
+    mesh.merge_vertices()
+    mesh.update_faces(mesh.nondegenerate_faces())
+    mesh.remove_unreferenced_vertices()
+    if len(mesh.faces) == 0:
+        raise ToolError("That mesh has no usable triangles.")
+    return mesh, before - len(mesh.faces)
+
+
+def describe(mesh):
+    lo, hi = mesh.bounds
+    watertight = bool(mesh.is_watertight)
+    info = {
+        "extents": [round(float(v), 3) for v in (hi - lo)],
+        "min": [round(float(v), 3) for v in lo],
+        "max": [round(float(v), 3) for v in hi],
+        "vertices": int(len(mesh.vertices)),
+        "faces": int(len(mesh.faces)),
+        "watertight": watertight,
+        "pieces": int(mesh.body_count),
+        "volume_cm3": round(abs(float(mesh.volume)) / 1000.0, 3) if watertight else None,
+    }
+    return info
+
+
+def write_view(mesh, glb_path):
+    """The viewer copy: Z-up millimetres -> Y-up metres."""
+    view = mesh.copy()
+    view.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
+    view.apply_scale(0.001)
+    os.makedirs(os.path.dirname(os.path.abspath(glb_path)), exist_ok=True)
+    view.export(glb_path)
+
+
+def save_work(mesh, ply_path):
+    os.makedirs(os.path.dirname(os.path.abspath(ply_path)), exist_ok=True)
+    mesh.export(ply_path)
+
+
+def about(mesh, axis_index, where):
+    """A point on the bounding box to scale/rotate about: 'min' or 'center' per axis."""
+    lo, hi = mesh.bounds
+    return lo[axis_index] if where == "min" else (lo[axis_index] + hi[axis_index]) / 2.0
+
+
+def pick_axis(mesh, name):
+    """'long' means whichever of X/Y is the longer one."""
+    if name == "long":
+        ext = mesh.extents
+        return 0 if ext[0] >= ext[1] else 1
+    if name not in AXES:
+        raise ToolError(f"Unknown direction '{name}'.")
+    return AXES[name]
+
+
+def scale_about(mesh, factors, origin):
+    m = np.eye(4)
+    for i in range(3):
+        m[i, i] = factors[i]
+        m[i, 3] = origin[i] * (1 - factors[i])
+    mesh.apply_transform(m)
+    return mesh
+
+
+def op_scale_axis(mesh, p):
+    i = pick_axis(mesh, p["axis"])
+    value = float(p["value"])
+    mode = p.get("mode", "set")
+    current = float(mesh.extents[i])
+    if current <= 0:
+        raise ToolError("The model has no size in that direction.")
+    if mode == "set":
+        factor = value / current
+    elif mode == "add":
+        factor = (current + value) / current
+    elif mode == "percent":
+        factor = (100.0 + value) / 100.0
+    else:
+        raise ToolError(f"Unknown scale mode '{mode}'.")
+    if factor <= 0.01 or factor > 100:
+        raise ToolError("That would make the model less than 1% or more than 100 times its size in that direction.")
+    factors = [1.0, 1.0, 1.0]
+    factors[i] = factor
+    # Height grows upward from the bed; the other two grow around the middle.
+    origin = [about(mesh, k, "min" if (k == 2) else "center") for k in range(3)]
+    scale_about(mesh, factors, origin)
+    return f"{'xyz'[i].upper()} is now {mesh.extents[i]:.1f} mm"
+
+
+def op_scale_factor(mesh, p):
+    factor = float(p["factor"])
+    if factor <= 0.01 or factor > 100:
+        raise ToolError("That scale is out of range.")
+    origin = [about(mesh, k, "min" if (k == 2) else "center") for k in range(3)]
+    scale_about(mesh, [factor] * 3, origin)
+    return f"scaled to {factor:g}x"
+
+
+def op_scale_largest(mesh, p):
+    target = float(p["mm"])
+    largest = float(max(mesh.extents))
+    if largest <= 0 or target <= 0:
+        raise ToolError("That size doesn't work.")
+    return op_scale_factor(mesh, {"factor": target / largest})
+
+
+def op_mirror(mesh, p):
+    i = pick_axis(mesh, p["axis"])
+    normal = [0, 0, 0]
+    normal[i] = 1
+    mesh.apply_transform(trimesh.transformations.reflection_matrix(mesh.bounding_box.centroid, normal))
+    return f"mirrored along {'xyz'[i].upper()}"
+
+
+def op_rotate(mesh, p):
+    i = pick_axis(mesh, p["axis"])
+    degrees = float(p["degrees"])
+    axis = [0, 0, 0]
+    axis[i] = 1
+    lo, _ = mesh.bounds
+    centre = mesh.bounding_box.centroid
+    old_floor = float(lo[2])
+    mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(degrees), axis, centre))
+    # Rotating should not lift or sink the model: keep it where it stood.
+    new_lo, new_hi = mesh.bounds
+    mesh.apply_translation([0, 0, old_floor - float(new_lo[2])])
+    return f"rotated {degrees:g} degrees around {'xyz'[i].upper()}"
+
+
+def op_bed(mesh, p):
+    lo, hi = mesh.bounds
+    mesh.apply_translation([-(lo[0] + hi[0]) / 2.0, -(lo[1] + hi[1]) / 2.0, -lo[2]])
+    return "placed on the bed, centred"
+
+
+def op_simplify(mesh, p):
+    percent = float(p["percent"])
+    target = max(4, int(len(mesh.faces) * percent / 100.0))
+    if target >= len(mesh.faces):
+        raise ToolError("It doesn't have that many triangles to remove.")
+    return mesh.simplify_quadric_decimation(face_count=target), f"simplified to {target:,} triangles"
+
+
+def lossless_repair(mesh):
+    """Fixes what can be fixed without changing the shape or dropping anything.
+
+    Unlike the print pipeline's repair script (made for generated figures, and
+    happy to throw away pieces that are not joined to the main body), this
+    keeps every piece: a downloaded model may well be several parts.
+    """
+    fixed = mesh.copy()
+    fixed.merge_vertices()
+    fixed.update_faces(fixed.nondegenerate_faces())
+    fixed.update_faces(fixed.unique_faces())
+    fixed.remove_unreferenced_vertices()
+    trimesh.repair.fix_winding(fixed)
+    trimesh.repair.fix_inversion(fixed)
+    trimesh.repair.fix_normals(fixed)
+    trimesh.repair.fill_holes(fixed)
+    return fixed
+
+
+def rebuild_solid(mesh):
+    """Last resort: voxelise and rebuild the surface. Always closed, but fine detail is lost."""
+    largest = float(max(mesh.extents))
+    if largest <= 0:
+        raise ToolError("That mesh has no size.")
+    solid = mesh.voxelized(pitch=largest / REBUILD_RESOLUTION).fill()
+    rebuilt = solid.marching_cubes
+    # marching_cubes hands back voxel-grid units; put it back where the model was, in its own units.
+    if float(max(rebuilt.extents)) < largest * 0.5 or float(max(rebuilt.extents)) > largest * 2:
+        rebuilt.apply_transform(solid.transform)
+    if len(rebuilt.faces) == 0:
+        raise ToolError("I couldn't rebuild that mesh.")
+    trimesh.repair.fix_normals(rebuilt)
+    return rebuilt
+
+
+def op_repair(mesh, p):
+    before = describe(mesh)
+    fixed = lossless_repair(mesh)
+    if fixed.is_watertight:
+        parts = f", {before['pieces']} pieces kept" if before["pieces"] > 1 else ""
+        return fixed, ("it was already solid; tidied it up" if before["watertight"] else "closed the holes, fixed the surface direction") + parts
+    return fixed, ("closed what I could without changing the shape, but it still isn't a closed solid. "
+                   "Say \"rebuild it as a solid\" if you need that; it fixes it but loses fine detail")
+
+
+def op_rebuild(mesh, p):
+    return rebuild_solid(mesh), "rebuilt the surface as a solid (fine detail is slightly softened)"
+
+
+def manifold_of(mesh):
+    import manifold3d
+    m = manifold3d.Manifold(manifold3d.Mesh(
+        vert_properties=np.asarray(mesh.vertices, dtype=np.float32),
+        tri_verts=np.asarray(mesh.faces, dtype=np.uint32),
+    ))
+    if m.status() != manifold3d.Error.NoError or m.is_empty():
+        return None
+    return m
+
+
+def from_manifold(m):
+    out = m.to_mesh()
+    return trimesh.Trimesh(vertices=np.asarray(out.vert_properties)[:, :3], faces=np.asarray(out.tri_verts), process=False)
+
+
+def solid_for_cutting(mesh):
+    """Cutting needs a closed, solid mesh. Try a lossless repair if it isn't one."""
+    m = manifold_of(mesh)
+    if m is not None:
+        return mesh, m, ""
+    fixed = lossless_repair(mesh)
+    m = manifold_of(fixed)
+    if m is not None:
+        return fixed, m, " (I closed the holes first so it could be cut)"
+    raise ToolError("I can't cut this one because it isn't a closed solid and closing the holes didn't fix it. "
+                    "Say \"rebuild it as a solid\" first (it loses a little fine detail), then ask again.")
+
+
+def cut_position(mesh, i, p):
+    lo, hi = mesh.bounds
+    size = float(hi[i] - lo[i])
+    if "fraction" in p:
+        return float(lo[i]) + size * float(p["fraction"])
+    distance = float(p["distance"])
+    return float(lo[i]) + distance if p.get("from", "min") == "min" else float(hi[i]) - distance
+
+
+def op_cut(mesh, p):
+    i = pick_axis(mesh, p["axis"])
+    at = cut_position(mesh, i, p)
+    lo, hi = mesh.bounds
+    if not (lo[i] + 0.01 < at < hi[i] - 0.01):
+        raise ToolError("That cut would be outside the model.")
+    keep = p.get("keep", "below")
+    mesh, m, note = solid_for_cutting(mesh)
+    normal = [0.0, 0.0, 0.0]
+    normal[i] = 1.0 if keep == "above" else -1.0
+    # trim_by_plane keeps what lies in the direction of the normal.
+    offset = at if keep == "above" else -at
+    cut = m.trim_by_plane(normal, offset)
+    if cut.is_empty():
+        raise ToolError("Nothing would be left after that cut.")
+    return from_manifold(cut), f"kept the {keep} part, cut at {'xyz'[i].upper()} = {at:.1f} mm{note}"
+
+
+def op_flatten_bottom(mesh, p):
+    """Slices a sliver off the bottom so the model has a flat face to sit on."""
+    lo, hi = mesh.bounds
+    floor = float(lo[2])
+    depth = max(0.4, 0.015 * float(hi[2] - lo[2]))
+    cut, note = op_cut(mesh, {"axis": "z", "distance": depth, "from": "min", "keep": "above"})
+    cut.apply_translation([0, 0, floor - float(cut.bounds[0][2])])
+    return cut, f"took {depth:.1f} mm off the bottom to make it flat"
+
+
+def op_split(mesh, p):
+    """Cuts in two and lays the halves out side by side, cut faces down, ready to print."""
+    i = pick_axis(mesh, p["axis"])
+    at = cut_position(mesh, i, {"fraction": p.get("fraction", 0.5)})
+    mesh, m, note = solid_for_cutting(mesh)
+    normal = [0.0, 0.0, 0.0]
+    normal[i] = 1.0
+    top = m.trim_by_plane(normal, at)
+    normal[i] = -1.0
+    bottom = m.trim_by_plane(normal, -at)
+    if top.is_empty() or bottom.is_empty():
+        raise ToolError("That cut would leave nothing on one side.")
+    a, b = from_manifold(bottom), from_manifold(top)
+    gap = 10.0
+    if i == 2:
+        # The top half goes upside down so its flat cut face sits on the bed.
+        b.apply_transform(trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0], b.bounding_box.centroid))
+        for half in (a, b):
+            half.apply_translation([0, 0, -float(half.bounds[0][2])])
+        b.apply_translation([float(a.bounds[1][0] - b.bounds[0][0]) + gap, 0, 0])
+    else:
+        j = 0 if i != 0 else 1
+        step = [0.0, 0.0, 0.0]
+        step[i] = float(a.bounds[1][i] - b.bounds[0][i]) + gap
+        b.apply_translation(step)
+    both = trimesh.util.concatenate([a, b])
+    return both, f"split into two halves, laid out side by side{note}"
+
+
+def apply_op(mesh, name, p):
+    note = None
+    if name == "scale-axis":
+        note = op_scale_axis(mesh, p)
+    elif name == "scale-factor":
+        note = op_scale_factor(mesh, p)
+    elif name == "scale-largest":
+        note = op_scale_largest(mesh, p)
+    elif name == "mirror":
+        note = op_mirror(mesh, p)
+    elif name == "rotate":
+        note = op_rotate(mesh, p)
+    elif name == "bed":
+        note = op_bed(mesh, p)
+    elif name == "simplify":
+        mesh, note = op_simplify(mesh, p)
+    elif name == "repair":
+        mesh, note = op_repair(mesh, p)
+    elif name == "rebuild":
+        mesh, note = op_rebuild(mesh, p)
+    elif name == "cut":
+        mesh, note = op_cut(mesh, p)
+    elif name == "split":
+        mesh, note = op_split(mesh, p)
+    elif name == "flatten-bottom":
+        mesh, note = op_flatten_bottom(mesh, p)
+    else:
+        raise ToolError(f"Unknown operation '{name}'.")
+    return mesh, note
+
+
+def parse_pairs(items):
+    out = {}
+    for item in items:
+        if "=" not in item:
+            raise ToolError(f"Bad option '{item}'.")
+        k, v = item.split("=", 1)
+        out[k] = v
+    return out
+
+
+def main(argv):
+    cmd = argv[1]
+
+    if cmd == "import":
+        src, work, view = argv[2:5]
+        mesh = load_any(src)
+        mesh, dropped = clean(mesh)
+        # The file may have had faces that were not triangles, or loose vertices; this is the state we keep.
+        save_work(mesh, work)
+        write_view(mesh, view)
+        info = describe(mesh)
+        info["degenerate_removed"] = int(dropped)
+        return {"ok": True, "info": info}
+
+    if cmd == "inspect":
+        mesh = trimesh.load(argv[2])
+        return {"ok": True, "info": describe(mesh)}
+
+    if cmd == "view":
+        mesh = trimesh.load(argv[2])
+        write_view(mesh, argv[3])
+        return {"ok": True}
+
+    if cmd == "op":
+        src, dst, view, name = argv[2:6]
+        params = parse_pairs(argv[6:])
+        mesh = trimesh.load(src)
+        mesh, note = apply_op(mesh, name, params)
+        mesh, _ = clean(mesh)
+        save_work(mesh, dst)
+        write_view(mesh, view)
+        return {"ok": True, "note": note, "info": describe(mesh)}
+
+    if cmd == "export":
+        src, dst = argv[2:4]
+        params = parse_pairs(argv[4:])
+        mesh = trimesh.load(src)
+        if "scale" in params:
+            mesh.apply_scale(float(params["scale"]))
+        os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+        mesh.export(dst)
+        return {"ok": True}
+
+    raise ToolError(f"Unknown command '{cmd}'.")
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv)
+        print(json.dumps(result))
+    except ToolError as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        sys.exit(1)
+    except Exception as e:  # anything unexpected: still one line of JSON for the caller
+        print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}))
+        sys.exit(1)
