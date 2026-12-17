@@ -2,7 +2,7 @@
 //   npx tsx scripts/modelcheck.ts
 import {
   fitTargetOf, checkSizeAnswer, parseModelCommand, nextCopyName, safeModelName,
-  modelWords, swapReferentForIt, cleanLook, isBodyTarget, replaceEditOffer } from "../modelEdit";
+  modelWords, swapReferentForIt, cleanLook, isBodyTarget, replaceEditOffer, answerToWhichHalf, WHICH_HALF_QUESTION } from "../modelEdit";
 
 let failed = 0;
 function expect(message: string, want: string | null, copy?: boolean | null) {
@@ -195,6 +195,21 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
   eq("offer: a statement", replaceEditOffer("I can resize it if you give me a size."), null);
   eq("offer: question that isn't an offer", replaceEditOffer("Is it the opening you want to resize?"), null);
   eq("offer: mid-reply offer is left alone", replaceEditOffer("Want me to do that now? It takes a second."), null);
+  eq("half: bare answer", answerToWhichHalf("bottom half"), "keep the bottom half");
+  eq("half: the top", answerToWhichHalf("the top"), "keep the top half");
+  eq("half: with keep", answerToWhichHalf("Keep the left half."), "keep the left half");
+  eq("half: upper means top", answerToWhichHalf("upper half"), "keep the top half");
+  eq("half: i want the back", answerToWhichHalf("I want the back"), "keep the back half");
+  eq("half: both", answerToWhichHalf("both"), "split it in half");
+  eq("half: something else", answerToWhichHalf("make it taller"), null);
+  eq("half: not just a side word", answerToWhichHalf("bottom of the box is wrong"), null);
+  eq("half: the question matches its own pattern", WHICH_HALF_QUESTION.test(parseModelCommand("cut it in half")?.question ?? ""), true);
+  expect("make the diameter 10mm", "scale-diameter:mm=10");
+  expect("make the diameter be 10mm", "scale-diameter:mm=10");
+  expect("set the diameter to 1cm", "scale-diameter:mm=10");
+  expect("make it 10mm in diameter", "scale-diameter:mm=10");
+  expect("change the diameter of it to 2 inches", "scale-diameter:mm=50.8");
+  expect("make the diameter 10mm as a copy", "scale-diameter:mm=10", true);
   eq("body: finger", isBodyTarget("average man's ring finger"), true);
   eq("body: wrist", isBodyTarget("my wrist"), true);
   eq("body: a product", isBodyTarget("rtx 3060ti x trio"), false);

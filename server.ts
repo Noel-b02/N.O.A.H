@@ -16,7 +16,7 @@ import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
-import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, replaceEditOffer, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
+import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, replaceEditOffer, WHICH_HALF_QUESTION, answerToWhichHalf, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
 
 dotenv.config();
 
@@ -3633,8 +3633,11 @@ async function fitReply(entry: GeneratedModelEntry, target: string): Promise<str
 
 // Everything said about a model the user has open in the viewer. Returns null
 // when the message isn't about it, so normal chat carries on.
+// "Which half should I keep?" was just asked about this model, so "bottom half" is the answer.
+let pendingHalfQuestion: { modelId: string; createdAt: number } | null = null;
+
 async function handleModelTurn(message: string, openModelId?: string | null): Promise<ModelTurnReply | null> {
-  const text = message.trim();
+  let text = message.trim();
   if (pendingMeshEdit && Date.now() - pendingMeshEdit.createdAt > PENDING_MESH_EDIT_EXPIRY_MS) pendingMeshEdit = null;
 
   if (pendingMeshEdit) {
@@ -3656,6 +3659,12 @@ async function handleModelTurn(message: string, openModelId?: string | null): Pr
   const entry = openEditableModel(openModelId);
   if (!entry) return null;
 
+  if (pendingHalfQuestion && pendingHalfQuestion.modelId === entry.id && Date.now() - pendingHalfQuestion.createdAt < PENDING_MESH_EDIT_EXPIRY_MS) {
+    const asked = answerToWhichHalf(text);
+    if (asked) { console.log(`[model] Read "${text}" as the answer to "which half?": "${asked}"`); text = asked; }
+  }
+  pendingHalfQuestion = null;   // only the very next message answers it
+
   if (/\bask\s+me\s+(?:each|every)\s+time\b|\bask\s+me\s+again\b|\bstop\s+remembering\b/i.test(text)) {
     updateModelEntry(entry.id, e => { delete e.editMode; });
     return { response: `Okay, I'll ask whether to edit "${entry.subject}" directly or make a copy next time.` };
@@ -3672,7 +3681,10 @@ async function handleModelTurn(message: string, openModelId?: string | null): Pr
     command = parseModelCommand(asIt);
     if (!command) return { response: cannotEditReply(entry, "other") };
   }
-  if (command.kind === "ask") return { response: command.question ?? "Could you say a bit more about what to change?" };
+  if (command.kind === "ask") {
+    if (command.question && WHICH_HALF_QUESTION.test(command.question)) pendingHalfQuestion = { modelId: entry.id, createdAt: Date.now() };
+    return { response: command.question ?? "Could you say a bit more about what to change?" };
+  }
   if (command.kind === "cannot") {
     if (command.topic === "fit" && command.target) return { response: await fitReply(entry, command.target) };
     return { response: cannotEditReply(entry, command.topic) };

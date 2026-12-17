@@ -205,6 +205,32 @@ def op_scale_largest(mesh, p):
     return op_scale_factor(mesh, {"factor": target / largest})
 
 
+def op_scale_diameter(mesh, p):
+    """Sets the diameter of a round part (a spacer, a ring, a tube) and keeps its length.
+
+    The round cross-section is the two sides closest in size, so it works whichever
+    way the part lies. A part that isn't round has no one diameter, so that is refused.
+    """
+    target = float(p["mm"])
+    if target <= 0:
+        raise ToolError("That size doesn't work.")
+    parts = int(mesh.body_count)
+    if parts > 1:
+        raise ToolError(f"This file is made of {parts} separate pieces, so there's no single diameter. Cut or split it down to the one part first, or say which size you mean, like \"make it 10mm wide\".")
+    ex = [float(v) for v in mesh.extents]
+    pairs = [(abs(ex[a] - ex[b]), a, b) for a, b in ((0, 1), (0, 2), (1, 2))]
+    gap, a, b = min(pairs)
+    widest = max(ex[a], ex[b])
+    if widest <= 0 or gap > 0.3 * widest:
+        raise ToolError("It isn't round, so it has no single diameter. Say which size you mean, like \"make the width 10mm\".")
+    factor = target / widest
+    if factor <= 0.01 or factor > 100:
+        raise ToolError("That scale is out of range.")
+    origin = [about(mesh, k, "min" if (k == 2) else "center") for k in range(3)]
+    scale_about(mesh, [factor if k in (a, b) else 1.0 for k in range(3)], origin)
+    return f"set its diameter to {target:g} mm (was {widest:.1f}), keeping the {'XYZ'[3 - a - b]} length the same"
+
+
 def op_mirror(mesh, p):
     i = pick_axis(mesh, p["axis"])
     normal = [0, 0, 0]
@@ -394,6 +420,8 @@ def apply_op(mesh, name, p):
         note = op_scale_factor(mesh, p)
     elif name == "scale-largest":
         note = op_scale_largest(mesh, p)
+    elif name == "scale-diameter":
+        note = op_scale_diameter(mesh, p)
     elif name == "mirror":
         note = op_mirror(mesh, p)
     elif name == "rotate":

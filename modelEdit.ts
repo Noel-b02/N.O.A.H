@@ -228,6 +228,11 @@ function parseClause(c: string): ToolOp | null {
     };
   }
 
+  // "make the diameter 10mm", "set the diameter to 1cm", "make the diameter be 10mm", "make it 10mm in diameter"
+  m = c.match(new RegExp(String.raw`\b(?:make|set|change|scale|resize)\s+(?:the\s+)?diameter\s+(?:of\s+${REF}\s+)?(?:to\s+|=\s*|at\s+|be\s+|is\s+)?${NUM}\s*${UNIT}?`))
+    ?? c.match(new RegExp(String.raw`\b(?:make|set|scale|resize)\s+${REF}\s+(?:to\s+)?${NUM}\s*${UNIT}?\s+(?:in|across\s+in)\s+diameter\b`));
+  if (m) return { name: "scale-diameter", params: { mm: toMm(parseFloat(m[1]), m[2]) }, say: `set the diameter to ${m[1]} ${m[2] ?? "mm"}` };
+
   // "make the width 60mm", "set the height to 2cm", "scale the length of it to 120"
   m = c.match(new RegExp(String.raw`\b(?:make|set|scale|resize|change)\s+(?:the\s+)?(height|width|depth|length)\s+(?:of\s+${REF}\s+)?(?:to\s+|=\s*|at\s+)?${NUM}\s*${UNIT}?`));
   if (m) {
@@ -405,6 +410,20 @@ export function cleanLook(raw: string): string {
 // and what decides the fit is an opening the tool can't measure or change.
 export function isBodyTarget(target: string): boolean {
   return /\b(?:fingers?|thumbs?|hands?|wrists?|arms?|heads?|necks?|foot|feet|toes?|ankles?|waists?|legs?|hips?|ears?|nose|body|wearer|person|man|woman|men|women|kid|child|adult)(?:'s)?\b/i.test(target);
+}
+
+// ---------- answering "which half should I keep?" ----------
+
+// The question is asked when someone says "cut it in half". The natural answer is just "bottom half"
+// or "the top", which on its own isn't a command, so the reply is read as one when it follows the question.
+export const WHICH_HALF_QUESTION = /^Which half should I keep\?/;
+export function answerToWhichHalf(text: string): string | null {
+  const t = text.trim().toLowerCase().replace(/[.!]+$/, "");
+  if (/^(?:ok(?:ay)?[, ]+)?(?:both(?: of them| halves)?|split(?: it)?|each|both sides)$/.test(t)) return "split it in half";
+  const m = t.match(/^(?:ok(?:ay)?[, ]+)?(?:(?:keep|take|give me|i(?:'d| would)? (?:want|like)|just|only)\s+)?(?:the\s+)?(top|bottom|upper|lower|left|right|front|back|rear)(?:\s+(?:half|part|side|one|section))?$/);
+  if (!m) return null;
+  const side = ({ upper: "top", lower: "bottom", rear: "back" } as Record<string, string>)[m[1]] ?? m[1];
+  return `keep the ${side} half`;
 }
 
 // ---------- the chat model offering edits the tool never makes ----------
