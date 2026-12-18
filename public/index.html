@@ -87,6 +87,11 @@
     }
     body.panel-resizing { cursor: col-resize; user-select: none; }
     body.panel-resizing model-viewer, body.panel-resizing iframe { pointer-events: none; }
+    /* The numbered badges on parts you have picked (model-viewer places them on the model). */
+    .pick-badge { display: block; width: 22px; height: 22px; margin: -11px 0 0 -11px; line-height: 18px; text-align: center; border-radius: 50%;
+      background: #f59e0b; color: #0b1020; border: 2px solid #fff; font: 700 12px ui-monospace, monospace; pointer-events: none;
+      box-shadow: 0 0 8px rgba(245, 158, 11, .8); transition: opacity .2s; }
+    .pick-badge:not([data-visible]) { opacity: .5; }
   </style>
 </head>
 <body class="text-slate-200 h-screen flex flex-col overflow-hidden relative">
@@ -665,17 +670,18 @@
       partPicker.setEditable(false);
     }
 
-    // Picking a part of a model you brought in. Hover lights the part under the mouse, a click picks it,
-    // Shift+click picks the whole separate piece it belongs to, and a double-click (or Esc) goes back to
-    // the whole model. What is picked goes along with your next message, so "make this wall 10mm tall"
-    // means that wall. The server cut the viewer file into one material per part (image23d/mesh_parts.py)
+    // Picking parts of a model you brought in. Hover lights the part under the mouse, a click picks it,
+    // Ctrl+click adds more (each gets a number badge, 1, 2, 3 in the order picked), Shift+click picks the
+    // whole separate piece a part belongs to, and a double-click (or Esc) goes back to the whole model.
+    // What is picked goes along with your next message, so "make this wall 10mm tall" means that wall and
+    // "delete 1 and 3" means the first and third picks. The server cut the viewer file into one material per part (image23d/mesh_parts.py)
     // and wrote the list of parts beside it (<file>.parts.json), so lighting one up needs no round trip.
     const partPicker = (() => {
       const HOVER = [0, 0.7, 1, 1], PICKED = [1, 0.55, 0, 1];
       const labelEl = document.getElementById('model-viewer-pick');
       let editable = false, list = null, loaded = false;
       let materials = new Map(), normal = new Map();     // part id -> material / its usual colour
-      let hover = null, picked = null;                   // { scope, id, ids, label }
+      let hover = null, picks = [];                      // each: { scope, id, ids, label, piece }
       let down = null, frame = 0, lastMove = null, token = 0;
 
       const partById = id => list && list.parts.find(p => p.id === id);
@@ -692,27 +698,49 @@
       function paint() {
         for (const [id, m] of materials) m.pbrMetallicRoughness.setBaseColorFactor(normal.get(id));
         if (hover) hover.ids.forEach(id => materials.get(id)?.pbrMetallicRoughness.setBaseColorFactor(HOVER));
-        if (picked) picked.ids.forEach(id => materials.get(id)?.pbrMetallicRoughness.setBaseColorFactor(PICKED));
+        picks.forEach(p => p.ids.forEach(id => materials.get(id)?.pbrMetallicRoughness.setBaseColorFactor(PICKED)));
         modelViewerEl.style.cursor = hover ? 'pointer' : '';
         say();
       }
+
+      // A numbered badge on each picked part, hung on a spot on its own surface (the server worked the spot out).
+      function badges() {
+        modelViewerEl.querySelectorAll('.pick-badge').forEach(b => b.remove());
+        if (!list) return;
+        picks.forEach((p, i) => {
+          const src = p.scope === 'piece' ? pieceById(p.id) : partById(p.id);
+          if (!src || !src.anchor) return;
+          const b = document.createElement('div');
+          b.className = 'pick-badge';
+          b.slot = 'hotspot-pick-' + (i + 1);
+          b.textContent = String(i + 1);
+          b.dataset.position = src.anchor.map(v => v + 'm').join(' ');
+          if (src.anchorNormal) b.dataset.normal = src.anchorNormal.join(' ');
+          b.dataset.visibilityAttribute = 'visible';             // the viewer then marks it data-visible while it faces us
+          modelViewerEl.appendChild(b);
+        });
+      }
+
+      function setPicks(next) { picks = next; paint(); badges(); }
 
       function say() {
         const on = editable && materials.size > 0;
         labelEl.classList.toggle('hidden', !on);
         if (!on) return;
         const several = h => h && h.scope === 'part' && h.piece && h.piece.parts.length > 1;
+        const list = picks.length === 1 ? picks[0].label : picks.map((p, i) => (i + 1) + ': ' + p.label).join('  ·  ');
         labelEl.textContent = hover
-          ? 'Click to pick: ' + hover.label + (several(hover) ? '  ·  Shift+click: its whole piece' : '')
-          : picked
-            ? 'Picked: ' + picked.label + '  ·  double-click the model (or Esc) to pick all of it'
-            : 'Hover a part to light it up, click to pick it, double-click to pick the whole model.';
-        labelEl.classList.toggle('text-amber-300', !!picked && !hover);
-        labelEl.classList.toggle('text-slate-400', !picked || !!hover);
+          ? (picks.length ? 'Ctrl+click to add: ' : 'Click to pick: ') + hover.label + (several(hover) ? '  ·  Shift+click: its whole piece' : '')
+          : picks.length
+            ? 'Picked ' + list + '  ·  Ctrl+click adds more, double-click (or Esc) picks the whole model'
+            : 'Hover a part to light it up, click to pick it (Ctrl+click for several), double-click to pick the whole model.';
+        labelEl.classList.toggle('text-amber-300', picks.length > 0 && !hover);
+        labelEl.classList.toggle('text-slate-400', !picks.length || !!hover);
       }
 
       function reset() {
-        hover = null; picked = null; list = null; loaded = false; materials = new Map(); normal = new Map();
+        hover = null; picks = []; list = null; loaded = false; materials = new Map(); normal = new Map();
+        modelViewerEl.querySelectorAll('.pick-badge').forEach(b => b.remove());
         token++;
         modelViewerEl.style.cursor = '';
         labelEl.classList.add('hidden');
@@ -767,14 +795,20 @@
         if (!list || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5) return;   // that was a drag
         const id = partUnder(e);
         if (id === null) return;
-        picked = target(id, e.shiftKey);
-        paint();
+        const t = target(id, e.shiftKey);
+        if (!t) return;
+        if (e.ctrlKey || e.metaKey) {                          // add it, or take it off again
+          const at = picks.findIndex(p => p.scope === t.scope && p.id === t.id);
+          setPicks(at >= 0 ? picks.filter((_, i) => i !== at) : [...picks, t]);
+        } else {
+          setPicks([t]);
+        }
       });
-      modelViewerEl.addEventListener('dblclick', () => { if (picked) { picked = null; paint(); } });
+      modelViewerEl.addEventListener('dblclick', () => { if (picks.length) setPicks([]); });
 
       // Moving around a model you opened. The viewer pans with right-drag or Shift+drag; holding the mouse
-      // wheel down does it too (passed on as a right-drag), and the wheel zooms toward what the mouse is over,
-      // so a small piece on a big plate can be zoomed right in on.
+      // wheel down does it too, and the wheel zooms toward what the mouse is over, so a small piece on a
+      // big plate can be zoomed right in on.
       modelViewerEl.addEventListener('mousedown', e => { if (editable && e.button === 1) e.preventDefault(); }, true);   // no auto-scroll circle
       // Holding the wheel down and dragging pans (the model follows the mouse).
       let panning = null;
@@ -840,7 +874,7 @@
         placeAnchor();
       });
       document.addEventListener('keydown', e => {
-        if (e.key === 'Escape' && picked && !modelViewerPanel.classList.contains('hidden')) { picked = null; paint(); }
+        if (e.key === 'Escape' && picks.length && !modelViewerPanel.classList.contains('hidden')) setPicks([]);
       });
 
       return {
@@ -852,11 +886,11 @@
           modelViewerEl.toggleAttribute('disable-tap', on);
           // Allow zooming in close enough to look at a small piece (the default stops well short on a big model).
           modelViewerEl.minCameraOrbit = on ? 'auto auto 0.012m' : 'auto auto auto';
-          if (on) prepare(); else { hover = null; picked = null; if (list) paint(); labelEl.classList.add('hidden'); }
+          if (on) prepare(); else { hover = null; picks = []; if (list) { paint(); badges(); } labelEl.classList.add('hidden'); }
         },
-        // What goes along with a chat message: the part picked, or nothing (= the whole model).
+        // What goes along with a chat message: the parts picked (in order), or nothing (= the whole model).
         selection() {
-          return picked && currentModelId ? { modelId: currentModelId, scope: picked.scope, id: picked.id } : null;
+          return picks.length && currentModelId ? { modelId: currentModelId, items: picks.map(p => ({ scope: p.scope, id: p.id })) } : null;
         }
       };
     })();

@@ -416,9 +416,57 @@ export function isBodyTarget(target: string): boolean {
 
 // ---------- a part picked in the viewer ----------
 
-// What the page sends along with a message when something is picked: one part of one model, or a
-// whole piece of it (a ring on a print plate). Nothing picked means the whole model, as always.
-export interface ModelSelection { modelId: string; scope: "part" | "piece"; id: number; }
+// What the page sends along with a message when something is picked: parts of one model and/or whole
+// pieces of it (a ring on a print plate), in the order they were picked (the viewer numbers them 1, 2, 3).
+// Nothing picked means the whole model, as always.
+export interface PickedItem { scope: "part" | "piece"; id: number; }
+export interface ModelSelection { modelId: string; items: PickedItem[]; }
+
+// Which of the picked parts a message is about. "delete 1 and 3", "make part 2 20mm across" name some by their
+// number; "make them 20mm across", "delete these", "both" mean all of them. `numbers` are the viewer's 1-based
+// badge numbers, null for all. `text` is the message with that wording turned into "it" (or "this" after a
+// delete), so the ordinary wording rules can read the rest. { problem } when it can't be understood.
+export type PickWording = { text: string; numbers: number[] | null } | { problem: string };
+
+const NUM_LIST = String.raw`\d{1,3}(?:\s*(?:,|&|\+|and|,\s*and)\s*#?\d{1,3})*`;
+const EXPLICIT_PARTS = new RegExp(String.raw`(?:\b(?:parts?|numbers?|nos?\.?|picks?|items?)\s*#?|#)(${NUM_LIST})\b(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent))`, "gi");
+const BARE_PARTS = new RegExp(String.raw`\b(?:delete|remove|erase|make|set|scale|resize|change|grow|shrink|stretch|widen|lengthen)\s+(${NUM_LIST})(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent|x\b|times))(?!\d)`, "i");
+const ALL_PARTS = new RegExp(String.raw`\b(?:all\s+of\s+(?:them|these|those)|all\s+(?:of\s+)?the\s+(?:selected|picked|highlighted|chosen)\s+${PART_WORDS}|(?:these|those)(?:\s+${PART_WORDS})?|(?:the\s+)?(?:selected|picked|highlighted|chosen)\s+${PART_WORDS}|them|both(?:\s+of\s+them)?|each(?:\s+one)?)\b`, "i");
+
+const numbersOf = (list: string) => [...list.matchAll(/\d+/g)].map(m => parseInt(m[0], 10));
+
+export function readPickWording(message: string, count: number): PickWording | null {
+  const deleting = /^\s*(?:(?:ok(?:ay)?|now|please|can you|could you|just)\s+)*(?:delete|remove|erase|get\s+rid\s+of)\b/i.test(message);
+  const it = deleting ? "this" : "it";
+
+  const explicit = [...message.matchAll(EXPLICIT_PARTS)];
+  if (explicit.length > 1) return { problem: "Say one change at a time when they are different parts, for example \"make 1 20mm across\", then \"make 2 10mm across\"." };
+  let numbers: number[] | null = null;
+  let text = message;
+  if (explicit.length === 1) {
+    numbers = numbersOf(explicit[0][1]);
+    text = message.replace(explicit[0][0], it);
+  } else {
+    const bare = message.match(BARE_PARTS);
+    if (bare && numbersOf(bare[1]).every(n => n >= 1 && n <= Math.max(count, 9))) {   // single digits read as part numbers even past the count, so "make 7 ..." says there's no part 7
+      numbers = numbersOf(bare[1]);
+      text = message.replace(bare[0], bare[0].replace(bare[1], it));
+    } else if (ALL_PARTS.test(message)) {
+      text = message.replace(ALL_PARTS, it);       // all of them
+    } else {
+      return null;
+    }
+  }
+  if (numbers) {
+    const bad = numbers.find(n => n < 1 || n > count);
+    if (bad !== undefined) {
+      return { problem: count === 0 ? "Nothing is picked yet. Hover over the model and click a part, then Ctrl+click to add more (they get numbers 1, 2, 3)."
+        : `There's no part ${bad} picked: you have ${count === 1 ? "1 picked (part 1)" : `${count} picked (parts 1 to ${count})`}.` };
+    }
+    numbers = [...new Set(numbers)];
+  }
+  return { text, numbers };
+}
 
 const POINTS_AT_PART = new RegExp(String.raw`\b(?:this|that|the)\s+(?:(?:selected|picked|highlighted|chosen|clicked)\s+)?${PART_WORDS}\b`, "i");
 
@@ -438,12 +486,19 @@ export function pointsAtAPart(message: string): boolean {
 
 // Edits that can be given to a picked part, by name. The rest work on the whole model only.
 const PART_EDITS = new Set(["scale-axis", "scale-factor", "scale-largest", "scale-diameter", "delete-part"]);
+export const PART_EDIT_NAMES: ReadonlySet<string> = PART_EDITS;
+export const looksLikeEdit = (message: string) => EDIT_WORDING.test(message) || /\b(?:delete|remove|erase|get\s+rid\s+of)\b/i.test(message);
 
-export function opsForSelection(ops: ToolOp[], sel: ModelSelection): { ops: ToolOp[] } | { problem: string } {
+// `numbers` are the badge numbers the message named (null: every picked part).
+export function opsForSelection(ops: ToolOp[], sel: ModelSelection, numbers: number[] | null = null): { ops: ToolOp[] } | { problem: string } {
   if (ops.some(o => !PART_EDITS.has(o.name))) {
-    return { problem: "That one works on the whole model, not a single picked part. Double-click the model to pick all of it, then say it again." };
+    return { problem: "That one works on the whole model, not a picked part. Double-click the model to pick all of it, then say it again." };
   }
-  return { ops: ops.map(o => ({ name: "part-op", params: { scope: sel.scope, part: sel.id, inner: o.name, ...o.params }, say: o.say })) };
+  const chosen = (numbers ?? sel.items.map((_, i) => i + 1)).map(n => ({ n, item: sel.items[n - 1] }));
+  if (chosen.length === 0 || chosen.some(c => !c.item)) return { problem: "Nothing is picked yet. Hover over the model and click a part first." };
+  // The tool gets the picks as text: "part:<id>:<badge number>,piece:<id>:<badge number>".
+  const targets = chosen.map(c => `${c.item.scope}:${c.item.id}:${c.n}`).join(",");
+  return { ops: ops.map(o => ({ name: "part-op", params: { targets, inner: o.name, ...o.params }, say: o.say })) };
 }
 
 // ---------- answering "which half should I keep?" ----------

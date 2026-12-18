@@ -3,7 +3,7 @@
 import {
   fitTargetOf, checkSizeAnswer, parseModelCommand, nextCopyName, safeModelName,
   modelWords, swapReferentForIt, cleanLook, isBodyTarget, replaceEditOffer, answerToWhichHalf, WHICH_HALF_QUESTION,
-  pointedAtPart, pointsAtAPart, opsForSelection } from "../modelEdit";
+  pointedAtPart, pointsAtAPart, opsForSelection, readPickWording } from "../modelEdit";
 
 let failed = 0;
 function expect(message: string, want: string | null, copy?: boolean | null) {
@@ -231,13 +231,46 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
   expect("delete this as a copy", "delete-part:", true);
   eq("delete: 'delete it' could mean everything, so no", parseModelCommand("delete it"), null);
   eq("delete: 'remove the top 5mm' is still a cut", parseModelCommand("remove the top 5mm")?.ops[0]?.name, "cut");
-  const sel = { modelId: "m", scope: "part" as const, id: 7 };
+  const sel = { modelId: "m", items: [{ scope: "part" as const, id: 7 }] };
   const ok = opsForSelection(parseModelCommand("make it 10mm tall")!.ops, sel);
-  eq("selection: scale-axis becomes a part-op", "ops" in ok ? ok.ops.map(o => [o.name, o.params.scope, o.params.part, o.params.inner, o.params.axis, o.params.value]) : ok, [["part-op", "part", 7, "scale-axis", "z", 10]]);
-  const del = opsForSelection(parseModelCommand("delete this")!.ops, { ...sel, scope: "piece" });
-  eq("selection: delete a piece", "ops" in del ? [del.ops[0].params.scope, del.ops[0].params.inner] : del, ["piece", "delete-part"]);
+  eq("selection: scale-axis becomes a part-op", "ops" in ok ? ok.ops.map(o => [o.name, o.params.targets, o.params.inner, o.params.axis, o.params.value]) : ok, [["part-op", "part:7:1", "scale-axis", "z", 10]]);
+  const del = opsForSelection(parseModelCommand("delete this")!.ops, { modelId: "m", items: [{ scope: "piece" as const, id: 3 }] });
+  eq("selection: delete a piece", "ops" in del ? [del.ops[0].params.targets, del.ops[0].params.inner] : del, ["piece:3:1", "delete-part"]);
   eq("selection: mirror is whole-model only", "problem" in opsForSelection(parseModelCommand("mirror it")!.ops, sel), true);
   eq("selection: a cut is whole-model only", "problem" in opsForSelection(parseModelCommand("remove the top 5mm")!.ops, sel), true);
+
+  // several picks, numbered in the order they were picked
+  const three = { modelId: "m", items: [{ scope: "part" as const, id: 7 }, { scope: "part" as const, id: 12 }, { scope: "piece" as const, id: 2 }] };
+  const wording = (msg: string, count = 3) => { const w = readPickWording(msg, count); return w === null ? null : "problem" in w ? "problem" : [w.text, w.numbers]; };
+  eq("multi: delete 1 and 3", wording("delete 1 and 3"), ["delete this", [1, 3]]);
+  eq("multi: remove 2", wording("remove 2"), ["remove this", [2]]);
+  eq("multi: make 1 and 2 20mm across", wording("make 1 and 2 20mm across"), ["make it 20mm across", [1, 2]]);
+  eq("multi: make 2 20mm across", wording("make 2 20mm across"), ["make it 20mm across", [2]]);
+  eq("multi: comma list", wording("make 1, 2 and 3 10% bigger"), ["make it 10% bigger", [1, 2, 3]]);
+  eq("multi: part 2", wording("make part 2 15mm taller"), ["make it 15mm taller", [2]]);
+  eq("multi: #2 and #3", wording("delete #2 and #3"), ["delete this", [2, 3]]);
+  eq("multi: parts 1 and 2", wording("set parts 1 and 2 to 12mm across"), ["set it to 12mm across", [1, 2]]);
+  eq("multi: a size is not a part number", wording("make 5 mm taller"), null);
+  eq("multi: a size is not a part number (2)", wording("make it 2 mm taller"), null);
+  eq("multi: a number above the count is a size, not a pick", wording("make 20 taller"), null);
+  eq("multi: a single digit past the count is a missing part", wording("make 7 taller"), "problem");
+  eq("multi: nothing picked, bare numbers", wording("make 1 and 2 20mm across", 0), "problem");
+  eq("multi: nothing picked, a size", wording("make 20mm taller", 0), null);
+  eq("multi: them", wording("make them 20mm across"), ["make it 20mm across", null]);
+  eq("multi: delete these", wording("delete these"), ["delete this", null]);
+  eq("multi: delete all of them", wording("delete all of them"), ["delete this", null]);
+  eq("multi: both", wording("make both 30mm across", 2), ["make it 30mm across", null]);
+  eq("multi: the selected parts", wording("make the selected parts 10% bigger"), ["make it 10% bigger", null]);
+  eq("multi: these walls", wording("make these walls 5mm taller"), ["make it 5mm taller", null]);
+  eq("multi: plain it", wording("make it 20mm across"), null);
+  eq("multi: no such part", wording("delete part 5"), "problem");
+  eq("multi: nothing picked", wording("delete part 2", 0), "problem");
+  eq("multi: different changes for different parts", wording("make part 1 20mm across and part 2 10mm across"), "problem");
+  const all = opsForSelection(parseModelCommand("make it 20mm across")!.ops, three, null);
+  eq("multi: all picks go to the tool", "ops" in all ? [all.ops.length, all.ops[0].params.targets, all.ops[0].params.inner, all.ops[0].params.mm] : all, [1, "part:7:1,part:12:2,piece:2:3", "scale-largest", 20]);
+  const some = opsForSelection(parseModelCommand("delete this")!.ops, three, [1, 3]);
+  eq("multi: a subset keeps the badge numbers", "ops" in some ? some.ops[0].params.targets : some, "part:7:1,piece:2:3");
+  eq("multi: a number that isn't picked", "problem" in opsForSelection(parseModelCommand("delete this")!.ops, three, [4]), true);
   eq("body: finger", isBodyTarget("average man's ring finger"), true);
   eq("body: wrist", isBodyTarget("my wrist"), true);
   eq("body: a product", isBodyTarget("rtx 3060ti x trio"), false);
