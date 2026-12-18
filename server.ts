@@ -13,6 +13,7 @@ import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
+import { agentModeNote, dropStrayGenerationOffer, repeatsPrevious, lastAssistantLine, notAgainNote, NOTHING_NEW_REPLY } from './chatReplies';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
@@ -3518,6 +3519,17 @@ function cannotEditReply(entry: GeneratedModelEntry, topic: "fit" | "other" = "o
   return `I can't do that to "${entry.subject}" yet: I can't reshape a model into something else or add text, slots, chamfers or bevels. ${can}`;
 }
 
+// The one folder the file tools can reach, read from mcp-servers.json, so what Noah says about
+// agent mode matches what it can really do. null when no file tools are set up.
+function filesystemToolFolder(): string | null {
+  if (!hasMcpTools()) return null;
+  try {
+    const servers = JSON.parse(fs.readFileSync(path.join(__dirname, "mcp-servers.json"), "utf-8")) as { args?: string[] }[];
+    const fsServer = servers.find(sv => (sv.args ?? []).some(a => /server-filesystem/.test(a)));
+    return fsServer?.args?.[fsServer.args.length - 1] ?? null;
+  } catch { return null; }
+}
+
 // What the general chat model is told when the user has a model of their own open in the viewer.
 // Without it that model guessed: "no 3D model is loaded", or "Want me to do that now?" about an
 // edit that only the edit tool can make.
@@ -3530,7 +3542,7 @@ function openModelRule(entry: GeneratedModelEntry | null, picked?: ModelSelectio
       : `They have clicked one part of it in the viewer: ${pickedLabel}. Changes they ask for apply to that part, not the whole model. `;
   const what = entry.looksLike ? ` (it looks like ${entry.looksLike})` : "";
   const size = entry.info ? `, ${sizeText(entry.info)}` : "";
-  return `The user has the 3D model "${entry.subject}"${what}${size} open in the viewer, so one is loaded. ${pick}You cannot change it yourself: a separate tool does that and replies by itself when the user words a change plainly ("make it 10mm taller", "make it 10% bigger", "split it in half", "keep the top half", "put a 10mm hole in the middle", "add a 20mm cylinder on top", "round the edges by 2mm", "repair it") — it did not run for this message. So never say you will resize, cut, scale or edit it, and never ask "want me to do that now?"; if they want a change, tell them to word it like those examples, and don't make up other wordings. It can only resize the whole model, cut, split, flip, rotate, repair, simplify, print or send it to Fusion: not reshape it, change an opening, or add text or colours, or put holes anywhere but the middle, or add anything but a block, cylinder or ball. \n\n`;
+  return `The user has the 3D model "${entry.subject}"${what}${size} open in the viewer, so one is loaded. ${pick}You cannot change it yourself: a separate tool does that and replies by itself when the user words a change plainly ("make it 10mm taller", "make it 10% bigger", "split it in half", "keep the top half", "put a 10mm hole in the middle", "add a 20mm cylinder on top", "round the edges by 2mm", "repair it") — it did not run for this message. So never say you will resize, cut, scale or edit it, and never ask "want me to do that now?"; if they want a change, tell them to word it like those examples, and don't make up other wordings. It can only resize the whole model, cut, split, flip, rotate, repair, simplify, print or send it to Fusion: not reshape it, change an opening, or add text or colours, or put holes anywhere but the middle, or add anything but a block, cylinder or ball. While they work on it, never end a reply by offering to make a different 3D model or a picture (not even of what you were just talking about) unless they asked for one. \n\n`;
 }
 
 // Looks at a picture of the model and says what it is ("a ring"). Remembered on the model, so the
@@ -6508,6 +6520,7 @@ app.post('/api/chat', async (req, res) => {
     // starting the mesh generation now" when nothing had started.
     `You can recognise people by their voice, and by their face while the camera is on: "learn my voice" makes you listen for about 20 seconds and learn it, and while the camera sees one person you keep learning their voice as they talk to you. So never say you can't recognise voices. You never say whose voices or faces you have learned except to the owner. It is a soft guard, not a lock: a recording or a photo could fool it. Learning their voice while the camera sees them stops only when the camera is off; there is no other switch or command for it, so never invent one.\n\n` +
 
+    agentModeNote(message, filesystemToolFolder()) +
     openModelRule(openEditableModel(openModelId), picked) +
     (has3DModel() ? "" : `You cannot make 3D models of real subjects: that part isn't installed, because the licence of the 3D model software doesn't allow it to be shipped with you (it has nothing to do with what is being modelled). Never offer to, whatever follows. `) +
     `You can generate pictures and make 3D models, but only through your own tools, which start by themselves when the user asks plainly ("generate a picture of X", "make a 3D model of X") — they didn't start for this message, and nothing you write here can start them. So never say you are making, generating or starting one. If the user seems to want one, ask instead, naming it: "Want me to make a 3D model of X?" — a yes will start it.\n\n` +
@@ -7865,6 +7878,7 @@ Now generate code for this request: "${message}"`;
 
    
     let aiResponse = await callOllamaStreamed(fullPrompt, isComplex ? 3000 : 300, wantsDeeperThinking);
+    const firstReply = aiResponse;
 
     console.log("RAW AI RESPONSE:");
     console.log(aiResponse);
@@ -8048,6 +8062,37 @@ Now generate code for this request: "${message}"`;
 
     if (silentModificationFailure) {
       console.warn("MODIFICATION REQUEST PRODUCED NO PROPOSAL — model replied without drafting a change:", aiResponse);
+    }
+
+    // The 4B, told it was repeating itself, gave the same reply again (seen live, three times in a
+    // row). One retry that shows it what it said and asks for something different; if it still
+    // repeats, say so plainly instead of saying it a fourth time.
+    // Only a reply written fresh for this message: a search or status answer can repeat legitimately.
+    if (aiResponse === firstReply && !isFreshLiveStatusQuery && !wantsModification && !hasAnyProposal && !isPureJsonResponse && !/\[(SEARCH|MCP_TOOL):/.test(aiResponse)) {
+      const previousReply = lastAssistantLine(conversationHistory);
+      if (repeatsPrevious(aiResponse, previousReply)) {
+        console.log("[repeat] The reply is the previous one again — asking once for a different one.");
+        if (canStream) streamWrite({ type: "reset", status: "One moment..." });
+        let again = "";
+        try {
+          again = (await callOllamaModel(fullPrompt + notAgainNote(previousReply!), isComplex ? 3000 : 300, selectedModel, 90000, 0.9)).trim();
+        } catch (err: any) {
+          console.warn("[repeat] The retry failed:", err.message);
+        }
+        aiResponse = again && !/\[(SEARCH|MCP_TOOL):/.test(again) && !repeatsPrevious(again, previousReply) ? again : NOTHING_NEW_REPLY;
+      }
+    }
+
+    // With a model of their own open, the reply can end in an offer from earlier in the chat ("Want
+    // me to make a 3D model of that new GPU setup?") that nobody asked for. Dropped before offers
+    // are remembered, so a "yes" can't start something unwanted.
+    if (!wantsModification && !hasAnyProposal && !isPureJsonResponse && openEditableModel(openModelId)) {
+      const withoutOffer = dropStrayGenerationOffer(aiResponse, message);
+      if (withoutOffer) {
+        console.log("[model] The reply ended with an offer to make something nobody asked for — dropped.");
+        if (canStream) streamWrite({ type: "reset", status: "One moment..." });
+        aiResponse = withoutOffer;
+      }
     }
 
     // A picture or 3D model can't have been made on this turn (those
