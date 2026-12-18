@@ -16,7 +16,7 @@ import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
-import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, replaceEditOffer, WHICH_HALF_QUESTION, answerToWhichHalf, pointedAtPart, pointsAtAPart, opsForSelection, ModelSelection, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
+import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, replaceEditOffer, WHICH_HALF_QUESTION, answerToWhichHalf, pointedAtPart, pointsAtAPart, opsForSelection, ModelSelection, readPickWording, PART_EDIT_NAMES, looksLikeEdit, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
 
 dotenv.config();
 
@@ -3236,20 +3236,25 @@ function removeViewerFile(viewerFile: string, done: (err: NodeJS.ErrnoException 
   fs.rm(path.join(MODELS_DIR, viewerFile), { force: true }, done);
 }
 
-// What the user has picked in the viewer, in words ("round hole, 19.9 mm across, 8.3 mm long").
+// What the user has picked in the viewer, in words, numbered as the viewer numbers them:
+// "1: round hole, 19.9 mm across, 8.3 mm long; 2: flat top, 30 × 30 mm".
 function selectionLabel(entry: GeneratedModelEntry, sel?: ModelSelection): string | null {
-  if (!sel || sel.modelId !== entry.id) return null;
+  if (!sel || sel.modelId !== entry.id || sel.items.length === 0) return null;
   try {
     const list = JSON.parse(fs.readFileSync(partsFileFor(entry.filename), "utf8"));
-    return (sel.scope === "piece" ? list.pieces : list.parts).find((p: any) => p.id === sel.id)?.label ?? null;
+    const words = sel.items.map(it => (it.scope === "piece" ? list.pieces : list.parts).find((p: any) => p.id === it.id)?.label ?? "a part");
+    return words.length === 1 ? words[0] : words.map((w: string, i: number) => `${i + 1}: ${w}`).join("; ");
   } catch {
     return null;
   }
 }
 
 function readSelection(raw: any): ModelSelection | undefined {
-  if (!raw || typeof raw.modelId !== "string" || (raw.scope !== "part" && raw.scope !== "piece") || !Number.isInteger(raw.id) || raw.id < 0) return undefined;
-  return { modelId: raw.modelId, scope: raw.scope, id: raw.id };
+  if (!raw || typeof raw.modelId !== "string" || !Array.isArray(raw.items)) return undefined;
+  const items = raw.items.slice(0, 40)
+    .filter((it: any) => it && (it.scope === "part" || it.scope === "piece") && Number.isInteger(it.id) && it.id >= 0)
+    .map((it: any) => ({ scope: it.scope, id: it.id }));
+  return items.length ? { modelId: raw.modelId, items } : undefined;
 }
 
 const newViewerName = () => `${Date.now()}-${randomBytes(3).toString("hex")}.glb`;
@@ -3519,7 +3524,10 @@ function cannotEditReply(entry: GeneratedModelEntry, topic: "fit" | "other" = "o
 function openModelRule(entry: GeneratedModelEntry | null, picked?: ModelSelection): string {
   if (!entry) return "";
   const pickedLabel = selectionLabel(entry, picked);
-  const pick = pickedLabel ? `They have clicked one part of it in the viewer: ${pickedLabel}. Changes they ask for apply to that part, not the whole model. ` : "";
+  const pick = !pickedLabel ? ""
+    : (picked?.items.length ?? 0) > 1
+      ? `They have picked ${picked!.items.length} parts of it in the viewer, numbered in the order picked (${pickedLabel}). Changes they ask for apply to the parts they name by number, or to all of them, not the whole model. `
+      : `They have clicked one part of it in the viewer: ${pickedLabel}. Changes they ask for apply to that part, not the whole model. `;
   const what = entry.looksLike ? ` (it looks like ${entry.looksLike})` : "";
   const size = entry.info ? `, ${sizeText(entry.info)}` : "";
   return `The user has the 3D model "${entry.subject}"${what}${size} open in the viewer, so one is loaded. ${pick}You cannot change it yourself: a separate tool does that and replies by itself when the user words a change plainly ("make it 10mm taller", "make it 10% bigger", "split it in half", "keep the top half", "repair it") — it did not run for this message. So never say you will resize, cut, scale or edit it, and never ask "want me to do that now?"; if they want a change, tell them to word it like those examples, and don't make up other wordings. It can only resize the whole model, cut, split, flip, rotate, repair, simplify, print or send it to Fusion: not reshape it, change an opening, or add holes, text or colours. \n\n`;
@@ -3635,9 +3643,26 @@ async function handleModelTurn(message: string, openModelId?: string | null, pic
 
   // A part picked in the viewer (hover and click) makes "this wall" mean that part.
   const selection = picked && picked.modelId === entry.id ? picked : undefined;
+  let pickedNumbers: number[] | null = null;       // which of the picked parts the message names (null: all of them)
+  let namedWhich = false;                          // ... and whether it named any (by number or "them")
   if (selection) {
-    const pointed = pointedAtPart(text);
-    if (pointed) { console.log(`[model] Read "${text}" as: "${pointed}" (a picked part)`); text = pointed; }
+    const w = readPickWording(text, selection.items.length);
+    if (w && "problem" in w) return { response: w.problem };
+    if (w) {
+      console.log(`[model] Read "${text}" as: "${w.text}" (picked parts ${w.numbers ? w.numbers.join(", ") : "all"})`);
+      text = w.text; pickedNumbers = w.numbers; namedWhich = true;
+    } else {
+      const pointed = pointedAtPart(text);
+      if (pointed) {
+        if (selection.items.length > 1) {
+          return { response: `You have ${selection.items.length} parts picked, so I don't know which "${text.match(/\b(?:this|that|the)\s+\w+/i)?.[0] ?? "this"}" is. Say its number, for example "make 2 10mm taller", or "make them all ..." for every picked part.` };
+        }
+        console.log(`[model] Read "${text}" as: "${pointed}" (a picked part)`); text = pointed;
+      }
+    }
+  } else if (looksLikeEdit(text)) {
+    const w = readPickWording(text, 0);
+    if (w && "problem" in w && fs.existsSync(partsFileFor(entry.filename))) return { response: w.problem };
   }
 
   if (/\bask\s+me\s+(?:each|every)\s+time\b|\bask\s+me\s+again\b|\bstop\s+remembering\b/i.test(text)) {
@@ -3677,10 +3702,14 @@ async function handleModelTurn(message: string, openModelId?: string | null, pic
     return { response: "Which part should I remove? Hover over the model and click it first (it lights up), then say \"delete this\". I won't delete the whole model." };
   }
   if (command.kind === "edit" && selection) {
-    const mapped = opsForSelection(command.ops, selection);
+    // Several picks and the message didn't say which ("make it 20mm across"): ask rather than guess.
+    if (selection.items.length > 1 && !namedWhich && command.ops.every(o => PART_EDIT_NAMES.has(o.name))) {
+      return { response: `You have ${selection.items.length} parts picked. Say which: for example "make 1 and 2 20mm across" or "delete 3", or say "them" for every picked part ("make them 20mm across").` };
+    }
+    const mapped = opsForSelection(command.ops, selection, pickedNumbers);
     if ("problem" in mapped) return { response: mapped.problem };
     command = { ...command, ops: mapped.ops };
-    console.log(`[model] Applying to a picked ${selection.scope}: ${selectionLabel(entry, selection) ?? "#" + selection.id}`);
+    console.log(`[model] Applying to picked parts: ${selectionLabel(entry, selection) ?? selection.items.length + " picked"}`);
   }
 
   if (command.kind === "undo") {

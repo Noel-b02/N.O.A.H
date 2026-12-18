@@ -257,6 +257,30 @@ def _label(kind, dims, extra):
 
 # ---------- the viewer file ----------
 
+def _add_anchors(mesh, found):
+    """Gives every part (and piece) a spot on its own surface to hang a number badge on, in the viewer's
+    coordinates (Y-up metres): the face nearest the middle of the part, and which way it faces."""
+    centres, normals, areas = mesh.triangles_center, mesh.face_normals, mesh.area_faces
+
+    def viewer(v):
+        return [float(v[0]), float(v[2]), float(-v[1])]
+
+    for part in found.parts:
+        idx = found.faces_of_part(part["id"])
+        if len(idx) == 0:
+            continue
+        w = areas[idx]
+        mid = (centres[idx] * w[:, None]).sum(axis=0) / max(float(w.sum()), 1e-12)
+        best = idx[int(np.argmin(np.linalg.norm(centres[idx] - mid, axis=1)))]
+        part["anchor"] = [c / 1000.0 for c in viewer(centres[best])]
+        part["anchorNormal"] = viewer(normals[best])
+    by_id = {p["id"]: p for p in found.parts}
+    for piece in found.pieces:
+        biggest = max((by_id[i] for i in piece["parts"] if i in by_id and "anchor" in by_id[i]), key=lambda p: p["faces"], default=None)
+        if biggest is not None:
+            piece["anchor"], piece["anchorNormal"] = biggest["anchor"], biggest["anchorNormal"]
+
+
 def write_parts_view(mesh, glb_path, json_path):
     """Writes the viewer .glb with one material per part, and the parts list beside it."""
     from trimesh.visual.material import PBRMaterial
@@ -273,6 +297,7 @@ def write_parts_view(mesh, glb_path, json_path):
             metallicFactor=0.0, roughnessFactor=0.7))
         scene.add_geometry(sub, node_name=f"part-{part['id']}", geom_name=f"part-{part['id']}")
     scene.export(glb_path, file_type="glb")
+    _add_anchors(mesh, found)
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(found.to_json(len(mesh.faces)), f)
     return found
@@ -292,47 +317,26 @@ def _write_back(mesh, sub, verts):
     mesh.vertices = v
 
 
-# ---------- editing one part ----------
+# ---------- editing picked parts ----------
 
-def apply_part_op(mesh, p, ops):
-    """Runs an operation on one picked part. `p` names the part and the operation:
-    scope=piece|part, part=<id>, inner=<operation>, plus that operation's own options.
-    `ops` maps operation names to the whole-mesh functions in model_tool.py."""
-    scope, ident, inner = p["scope"], int(p["part"]), p["inner"]
-    found = find_parts(mesh)
+def _resolve(found, scope, ident):
+    """One pick as faces to work on: (scope, id, face indices, what to call it, kind)."""
     # A piece that is a single part (a ring on a print plate): picking it is picking the piece.
     if scope == "part" and 0 <= ident < len(found.parts) and found.parts[ident]["piece"] >= 0:
         only = next((pc for pc in found.pieces if pc["id"] == found.parts[ident]["piece"]), None)
         if only is not None and len(only["parts"]) == 1:
             scope, ident = "piece", only["id"]
     if scope == "piece":
-        piece_ids = {pc["id"] for pc in found.pieces}
-        if ident not in piece_ids:
+        if ident not in {pc["id"] for pc in found.pieces}:
             raise PartError("That piece isn't there any more. Pick it again.")
-        idx = found.faces_of_piece(ident)
-        what = "that piece"
-    else:
-        if ident < 0 or ident >= len(found.parts):
-            raise PartError("That part isn't there any more. Pick it again.")
-        idx = found.faces_of_part(ident)
-        what = found.parts[ident]["label"].split(",")[0]
-        what = "that " + what
+        return scope, ident, found.faces_of_piece(ident), "that piece", "piece"
+    if ident < 0 or ident >= len(found.parts):
+        raise PartError("That part isn't there any more. Pick it again.")
+    part = found.parts[ident]
+    return scope, ident, found.faces_of_part(ident), "that " + part["label"].split(",")[0], part["kind"]
 
-    kind = "piece" if scope == "piece" else found.parts[ident]["kind"]
-    if len(idx) == 0:
-        raise PartError("There's nothing in that part.")
 
-    if inner == "delete-part":
-        keep = np.ones(len(mesh.faces), dtype=bool)
-        keep[idx] = False
-        if not keep.any():
-            raise PartError("That would remove the whole model. Nothing was changed.")
-        mesh.update_faces(keep)
-        mesh.remove_unreferenced_vertices()
-        return f"removed {what}" + ("" if scope == "piece" else "; the model now has an opening where it was")
-
-    params = {k: v for k, v in p.items() if k not in ("scope", "part", "inner")}
-
+def _edit_one(mesh, found, scope, ident, idx, what, kind, inner, params, ops):
     if scope == "piece":
         if inner not in ops:
             raise PartError("I can't do that to a single piece yet.")
@@ -342,6 +346,10 @@ def apply_part_op(mesh, p, ops):
         return f"{what}: {note}"
 
     part = found.parts[ident]
+    if inner == "scale-largest":                       # "make this hole 20mm across": a round part's size is its diameter
+        if kind != "round":
+            raise PartError("Say what you want to change on it: its width, its height, or (for a round section or hole) its diameter.")
+        inner, params = "scale-diameter", {"mm": params["mm"]}
     if inner in ("scale-diameter", "scale-factor"):
         if kind != "round":
             raise PartError("That isn't a round section, so it has no diameter. "
@@ -364,6 +372,72 @@ def apply_part_op(mesh, p, ops):
         return f"{what}: {note}; the surfaces beside it stretch to follow"
 
     raise PartError("I can't do that to a single part. Double-click the model to pick all of it, or Shift+click to pick a whole piece.")
+
+
+def parse_targets(text):
+    """"part:3:1,piece:2:2" -> [{scope, part, n}, ...] (the tool's options are plain text)."""
+    if not text:
+        return []
+    out = []
+    for item in str(text).split(","):
+        bits = item.strip().split(":")
+        if len(bits) < 2 or bits[0] not in ("part", "piece") or not bits[1].lstrip("-").isdigit():
+            raise PartError(f"Bad pick '{item}'.")
+        out.append({"scope": bits[0], "part": int(bits[1]), "n": int(bits[2]) if len(bits) > 2 and bits[2].isdigit() else None})
+    return out
+
+
+def apply_part_op(mesh, p, ops):
+    """Runs an operation on the picked parts. `p` names them and the operation:
+    targets="part:<id>:<badge number>,piece:<id>:<badge number>,..." (or one scope/part),
+    inner=<operation>, plus that operation's own options. Every pick is worked out on the model as it is
+    now, so numbers stay right however many are edited. `ops` maps operation names to the whole-mesh
+    functions in model_tool.py. All or nothing: one pick that can't take the edit fails the lot."""
+    inner = p["inner"]
+    targets = parse_targets(p.get("targets")) or [{"scope": p["scope"], "part": p["part"]}]
+    found = find_parts(mesh)
+
+    picks, seen = [], set()
+    for t in targets:
+        n = t.get("n")
+        try:
+            scope, ident, idx, what, kind = _resolve(found, t["scope"], int(t["part"]))
+        except PartError as e:
+            raise PartError(f"Part {n}: {e}" if n and len(targets) > 1 else str(e))
+        if len(idx) == 0:
+            raise PartError(f"Part {n} has nothing in it." if n and len(targets) > 1 else "There's nothing in that part.")
+        if (scope, ident) in seen:
+            continue
+        seen.add((scope, ident))
+        picks.append((scope, ident, idx, what, kind, n))
+    # A piece picked together with one of its own parts is just the piece.
+    whole_pieces = {ident for scope, ident, *_ in picks if scope == "piece"}
+    picks = [pk for pk in picks if not (pk[0] == "part" and found.parts[pk[1]]["piece"] in whole_pieces)]
+    many = len(picks) > 1
+
+    if inner == "delete-part":
+        keep = np.ones(len(mesh.faces), dtype=bool)
+        for _, _, idx, *_ in picks:
+            keep[idx] = False
+        if not keep.any():
+            raise PartError("That would remove the whole model. Nothing was changed.")
+        mesh.update_faces(keep)
+        mesh.remove_unreferenced_vertices()
+        if many:
+            opening = any(scope == "part" for scope, *_ in picks)
+            return f"removed {len(picks)} parts" + ("; the model now has openings where they were" if opening else "")
+        scope, _, _, what, _, _ = picks[0]
+        return f"removed {what}" + ("" if scope == "piece" else "; the model now has an opening where it was")
+
+    params = {k: v for k, v in p.items() if k not in ("scope", "part", "inner", "targets")}
+    notes = []
+    for scope, ident, idx, what, kind, n in picks:
+        label = f"part {n}" if many and n else what
+        try:
+            notes.append(_edit_one(mesh, found, scope, ident, idx, label, kind, inner, params, ops))
+        except PartError as e:
+            raise PartError(f"Part {n}: {e}" if many and n else str(e))
+    return "; ".join(notes)
 
 
 def _radial_scale(mesh, idx, part, factor):
