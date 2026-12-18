@@ -1,0 +1,3 @@
+# Batch files must keep their Windows (CRLF) line endings in the repository itself,
+# so the file GitHub serves for download is the one cmd.exe expects.
+*.cmd -text
