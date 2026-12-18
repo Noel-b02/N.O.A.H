@@ -430,6 +430,58 @@ def op_split(mesh, p):
     return both, f"split into two halves, laid out side by side{note}"
 
 
+def _rotation_to(d):
+    z = np.array([0.0, 0.0, 1.0])
+    d = np.asarray(d, dtype=float)
+    if np.allclose(d, z):
+        return np.eye(4)
+    if np.allclose(d, -z):
+        return trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0])
+    return trimesh.geometry.align_vectors(z, d)
+
+
+def cylinder_cutter(radius, length, start, direction):
+    """A solid cylinder starting at `start` and running `length` along `direction`, ready to cut with."""
+    cyl = trimesh.creation.cylinder(radius=radius, height=length, sections=64)
+    cyl.apply_transform(_rotation_to(direction))
+    cyl.apply_translation(np.asarray(start, dtype=float) + np.asarray(direction, dtype=float) * length / 2.0)
+    return manifold_of(cyl)
+
+
+def op_hole(mesh, p):
+    """Drills a round hole in the middle of the model, or of each picked face, section or piece."""
+    mm = float(p["mm"])
+    if mm < 0.2:
+        raise ToolError("That hole is under 0.2 mm across, which is too small to cut or print.")
+    depth = float(p["depth"]) if "depth" in p else None
+    if depth is not None and depth <= 0:
+        raise ToolError("A hole needs a depth above 0.")
+    try:
+        specs = mesh_parts.hole_specs(mesh, p)              # worked out on the model as it is now
+    except mesh_parts.PartError as e:
+        raise ToolError(str(e))
+    mesh, m, note = solid_for_cutting(mesh)
+    notes = []
+    for s in specs:
+        if mm >= 0.98 * s["width"]:
+            raise ToolError(f"A {mm:g} mm hole is as wide as {s['label']} ({s['width']:.1f} mm across), so nothing would be left around it.")
+        through = depth is None or depth >= s["extent"] - 0.05
+        length = s["extent"] + 1.0 if through else depth + 0.5
+        cutter = cylinder_cutter(mm / 2.0, length, s["point"] - s["dir"] * 0.5, s["dir"])
+        if cutter is None:
+            raise ToolError("I couldn't build that hole.")
+        before = m.volume()
+        m = m - cutter
+        if m.is_empty():
+            raise ToolError("That hole would leave nothing of the model.")
+        if before - m.volume() < 0.05 * np.pi * (mm / 2.0) ** 2:
+            raise ToolError(f"There's nothing to cut at {s['label']}: it's already open there, or the hole would miss the model. "
+                            "To widen an opening that's already there, pick it and say its diameter.")
+        how = "right through" if through else f"{depth:g} mm deep into"
+        notes.append(f"cut a {mm:g} mm hole {how} {s['label']}")
+    return from_manifold(m), "; ".join(notes) + note
+
+
 # What a picked part can be given: the same operations, run on that part alone (see mesh_parts.apply_part_op).
 PART_OPS = {"scale-axis": op_scale_axis, "scale-factor": op_scale_factor, "scale-largest": op_scale_largest, "scale-diameter": op_scale_diameter}
 
@@ -463,6 +515,8 @@ def apply_op(mesh, name, p):
         mesh, note = op_rebuild(mesh, p)
     elif name == "cut":
         mesh, note = op_cut(mesh, p)
+    elif name == "hole":
+        mesh, note = op_hole(mesh, p)
     elif name == "split":
         mesh, note = op_split(mesh, p)
     elif name == "flatten-bottom":

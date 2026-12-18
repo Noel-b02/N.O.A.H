@@ -1,6 +1,7 @@
 // Checks how messages about a model are read. No Noah, Ollama or Python needed:
 //   npx tsx scripts/modelcheck.ts
 import {
+  answerToHoleSize, HOLE_QUESTION,
   fitTargetOf, checkSizeAnswer, parseModelCommand, nextCopyName, safeModelName,
   modelWords, swapReferentForIt, cleanLook, isBodyTarget, replaceEditOffer, answerToWhichHalf, WHICH_HALF_QUESTION,
   pointedAtPart, pointsAtAPart, opsForSelection, readPickWording } from "../modelEdit";
@@ -86,8 +87,30 @@ expect("put it into Fusion 360", "fusion");
 expect("download it as stl", "download:stl");
 // Things the tools can't do get an honest answer instead of a guess
 for (const w of ["make this fit an MSI RTX 3060 Ti X Trio", "can you make it fit my graphics card",
-  "turn it into a vase", "convert this into a phone stand", "edit this file so it has a hole in the middle", "drill a hole in it",
-  "add a hole in the middle", "hollow it out", "round the corners", "round off the edges", "make the walls thicker", "engrave my name on it"]) expect(w, "cannot");
+  "turn it into a vase", "convert this into a phone stand",
+  "hollow it out", "round the corners", "round off the edges", "make the walls thicker", "engrave my name on it"]) expect(w, "cannot");
+// Holes: one round hole in the middle
+expect("put a 10mm hole in the middle", "hole:mm=10");
+expect("drill a 6 mm hole through it", "hole:mm=6");
+expect("can you make a hole in the middle that is 8mm wide", "hole:mm=8");
+expect("add a hole in the middle, 5mm across", "hole:mm=5");
+expect("cut a 2cm hole in the centre", "hole:mm=20");
+expect("make a 6mm hole 10mm deep", "hole:mm=6,depth=10");
+expect("make a hole with a depth of 4mm and a diameter of 6mm", "hole:mm=6,depth=4");
+expect("drill a hole with a radius of 3mm through it", "hole:mm=6");
+expect("put a 6mm hole in it from the bottom", "hole:mm=6,axis=z,side=min");
+expect("put a 6mm hole through it front to back", "hole:mm=6,axis=y");
+expect("put a 6mm hole through it side to side", "hole:mm=6,axis=x");
+expect("edit this file so it has a 12mm hole in the middle", "hole:mm=12");
+expect("put a hole in the middle", "ask");
+expect("drill a hole in it", "ask");
+expect("add a hole in the middle", "ask");
+expect("put holes in each corner", "ask");
+expect("drill 4 holes in it", "ask");
+expect("put a 5mm hole near the edge", "ask");
+// ...and none of these are new holes
+expect("fill the holes", "repair:");
+expect("make the hole 8mm wide", "cannot");   // only meaningful with the hole picked (see pointedAtPart)
 // ...while ordinary chat with a model open is left alone
 for (const w of ["turn it off", "what's the weather", "make me a coffee", "add milk to my shopping list", "change it to dark mode", "remind me to buy a hole punch"]) expect(w, null);
 // Printing
@@ -253,6 +276,8 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
   eq("multi: a size is not a part number", wording("make 5 mm taller"), null);
   eq("multi: a size is not a part number (2)", wording("make it 2 mm taller"), null);
   eq("multi: a number above the count is a size, not a pick", wording("make 20 taller"), null);
+  eq("multi: hole in 1 and 2", wording("put a 6mm hole in 1 and 2"), ["put a 6mm hole in it", [1, 2]]);
+  eq("multi: hole in 2", JSON.stringify(readPickWording("drill a hole in 2", 3)), JSON.stringify({ text: "drill a hole in it", numbers: [2] }));
   eq("multi: a single digit past the count is a missing part", wording("make 7 taller"), "problem");
   eq("multi: nothing picked, bare numbers", wording("make 1 and 2 20mm across", 0), "problem");
   eq("multi: nothing picked, a size", wording("make 20mm taller", 0), null);
@@ -278,5 +303,23 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
 }
 
 console.log(failed === 0 ? "all model wording checks passed" : `${failed} failed`);
+// Answering "How wide should the hole be?"
+{
+const eq = (label: string, got: unknown, want: unknown) => {
+  if (JSON.stringify(got) !== JSON.stringify(want)) { failed++; console.log(`FAIL  ${label}\n   want: ${JSON.stringify(want)}\n   got:  ${JSON.stringify(got)}`); }
+};
+eq("hole answer: a bare size", answerToHoleSize("8mm", "put a hole in the middle"), "put a hole in the middle, 8mm wide");
+eq("hole answer: keeps the depth said before", answerToHoleSize("make it 6", "drill a hole 10mm deep"), "drill a hole 10mm deep, 6mm wide");
+eq("hole answer: 2cm", answerToHoleSize("about 2 cm.", "put a hole in the middle"), "put a hole in the middle, 20mm wide");
+eq("hole answer: something else isn't one", answerToHoleSize("make it taller", "put a hole in the middle"), null);
+eq("hole answer: ... and reads back as a hole", (parseModelCommand(answerToHoleSize("8mm", "put a hole in the middle")!)?.ops[0].params.mm), 8);
+eq("hole question matches its own wording", HOLE_QUESTION.test(parseModelCommand("put a hole in the middle")!.question ?? ""), true);
+// a hole on picked parts goes to the tool with the picks
+{
+  const sel = { modelId: "m", items: [{ scope: "part" as const, id: 4 }, { scope: "piece" as const, id: 1 }] };
+  const r = opsForSelection(parseModelCommand("put a 6mm hole in the middle")!.ops, sel);
+  eq("selection: hole goes with the picks", "ops" in r ? JSON.stringify(r.ops.map(o => [o.name, o.params.targets, o.params.mm])) : r, '[["hole","part:4:1,piece:1:2",6]]');
+}
+}
 process.exit(failed === 0 ? 0 : 1);
 

@@ -430,6 +430,8 @@ export type PickWording = { text: string; numbers: number[] | null } | { problem
 
 const NUM_LIST = String.raw`\d{1,3}(?:\s*(?:,|&|\+|and|,\s*and)\s*#?\d{1,3})*`;
 const EXPLICIT_PARTS = new RegExp(String.raw`(?:\b(?:parts?|numbers?|nos?\.?|picks?|items?)\s*#?|#)(${NUM_LIST})\b(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent))`, "gi");
+// "put a 6mm hole in 1 and 2"
+const HOLE_IN_PARTS = new RegExp(String.raw`\bholes?\s+(?:in|into|on|through)\s+(${NUM_LIST})(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent|x\b|times))(?!\d)`, "i");
 const BARE_PARTS = new RegExp(String.raw`\b(?:delete|remove|erase|make|set|scale|resize|change|grow|shrink|stretch|widen|lengthen)\s+(${NUM_LIST})(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent|x\b|times))(?!\d)`, "i");
 const ALL_PARTS = new RegExp(String.raw`\b(?:all\s+of\s+(?:them|these|those)|all\s+(?:of\s+)?the\s+(?:selected|picked|highlighted|chosen)\s+${PART_WORDS}|(?:these|those)(?:\s+${PART_WORDS})?|(?:the\s+)?(?:selected|picked|highlighted|chosen)\s+${PART_WORDS}|them|both(?:\s+of\s+them)?|each(?:\s+one)?)\b`, "i");
 
@@ -447,7 +449,7 @@ export function readPickWording(message: string, count: number): PickWording | n
     numbers = numbersOf(explicit[0][1]);
     text = message.replace(explicit[0][0], it);
   } else {
-    const bare = message.match(BARE_PARTS);
+    const bare = message.match(BARE_PARTS) ?? message.match(HOLE_IN_PARTS);
     if (bare && numbersOf(bare[1]).every(n => n >= 1 && n <= Math.max(count, 9))) {   // single digits read as part numbers even past the count, so "make 7 ..." says there's no part 7
       numbers = numbersOf(bare[1]);
       text = message.replace(bare[0], bare[0].replace(bare[1], it));
@@ -485,7 +487,7 @@ export function pointsAtAPart(message: string): boolean {
 }
 
 // Edits that can be given to a picked part, by name. The rest work on the whole model only.
-const PART_EDITS = new Set(["scale-axis", "scale-factor", "scale-largest", "scale-diameter", "delete-part"]);
+const PART_EDITS = new Set(["scale-axis", "scale-factor", "scale-largest", "scale-diameter", "delete-part", "hole"]);
 export const PART_EDIT_NAMES: ReadonlySet<string> = PART_EDITS;
 export const looksLikeEdit = (message: string) => EDIT_WORDING.test(message) || /\b(?:delete|remove|erase|get\s+rid\s+of)\b/i.test(message);
 
@@ -498,7 +500,10 @@ export function opsForSelection(ops: ToolOp[], sel: ModelSelection, numbers: num
   if (chosen.length === 0 || chosen.some(c => !c.item)) return { problem: "Nothing is picked yet. Hover over the model and click a part first." };
   // The tool gets the picks as text: "part:<id>:<badge number>,piece:<id>:<badge number>".
   const targets = chosen.map(c => `${c.item.scope}:${c.item.id}:${c.n}`).join(",");
-  return { ops: ops.map(o => ({ name: "part-op", params: { targets, inner: o.name, ...o.params }, say: o.say })) };
+  // A hole changes the shape's faces, so it is its own operation (given the picks) rather than a part edit.
+  return { ops: ops.map(o => o.name === "hole"
+    ? { name: "hole", params: { targets, ...o.params }, say: o.say }
+    : { name: "part-op", params: { targets, inner: o.name, ...o.params }, say: o.say }) };
 }
 
 // ---------- answering "which half should I keep?" ----------
@@ -578,6 +583,66 @@ export function checkSizeAnswer(raw: string, results: SearchSnippet[]): ObjectSi
   return { product, dimsMm: [mm[0], mm[1], mm[2]], source };
 }
 
+// ---------- putting a hole in it ----------
+
+export const HOLE_QUESTION = /^How wide should the hole be\?/;
+const HOLE_ASK = 'How wide should the hole be? Say a size, like "10mm". I haven\'t changed anything yet.';
+const HOLE_VERBS = String.raw`(?:drill|bore|punch|poke|put|make|cut|add|place|create|give|need|want|has|have|with|get)`;
+
+// "put a 10mm hole in the middle", "drill a hole through it", "make a 6mm hole 10mm deep from the bottom".
+// One round hole in the middle: of the model, or of a picked flat face, round section or piece.
+// Returns null when the message isn't asking for a new hole.
+function parseHole(c: string, copy: boolean | null): ModelCommand | null {
+  if (!/\b(?:holes?|bores?|drill(?:ed|ing)?)\b/.test(c)) return null;
+  if (/\b(?:fill|repair|close|patch|fix|heal|plug|seal)\b|\bhole\s*punch/.test(c)) return null;
+  const wantsNew =
+    /\bdrill\b/.test(c) ||
+    new RegExp(String.raw`\b${HOLE_VERBS}\b.*\b(?:an?|another|one)\s+(?:[\w.-]+\s+){0,3}?(?:holes?|bores?)\b`).test(c) ||
+    new RegExp(String.raw`\b${HOLE_VERBS}\b.*\bholes\b`).test(c) ||
+    new RegExp(String.raw`\b${HOLE_VERBS}\b.*\d\s*(?:${UNIT})?\s*(?:wide\s+|across\s+|(?:in\s+)?diameter\s+)?(?:holes?|bores?)\b`).test(c);
+  if (!wantsNew) return null;
+  const say = (text: string): ModelCommand => ({ kind: "ask", ops: [], copy: null, unclear: [], question: text });
+  if (/\b(?:corners?|each|every|grid|pattern|rows?|array|near|next\s+to|beside|off[\s-]?cent(?:er|re)|(?:two|three|four|five|six|eight|[2-9])\s+(?:\w+\s+)?holes|holes)\b/.test(c)) {
+    return say('I can put one round hole in the middle of the model, or in the middle of a picked flat face, round section or piece, like "put a 10mm hole in the middle". Holes in corners, rows or other spots, and several at once, aren\'t something I can place yet. I haven\'t changed anything.');
+  }
+
+  let rest = c;
+  let depth: number | undefined;
+  const dm = rest.match(new RegExp(String.raw`${NUM}\s*${UNIT}?\s*(?:deep|depth|in\s+depth)\b|\b(?:depth|deep)\s+(?:of\s+|is\s+)?${NUM}\s*${UNIT}?`));
+  if (dm) {
+    depth = dm[1] !== undefined ? toMm(parseFloat(dm[1]), dm[2]) : toMm(parseFloat(dm[3]), dm[4]);
+    rest = rest.replace(dm[0], " ");
+  }
+  let mm: number | undefined;
+  let m = rest.match(new RegExp(String.raw`\bradius\s+(?:of\s+)?${NUM}\s*${UNIT}?`));
+  if (m) mm = 2 * toMm(parseFloat(m[1]), m[2]);
+  else if ((m = rest.match(new RegExp(String.raw`${NUM}\s*${UNIT}?\s*(?:wide|across|(?:in\s+)?diameter|dia)?\s*(?:holes?|bores?)\b`)))) mm = toMm(parseFloat(m[1]), m[2]);
+  else if ((m = rest.match(new RegExp(String.raw`\b(?:diameter|dia|width|size)\s+(?:of\s+|is\s+)?${NUM}\s*${UNIT}?`)))) mm = toMm(parseFloat(m[1]), m[2]);
+  else if ((m = rest.match(new RegExp(String.raw`${NUM}\s*${UNIT}\s*(?:wide|across|(?:in\s+)?diameter)\b`)))) mm = toMm(parseFloat(m[1]), m[2]);
+  if (mm === undefined || !(mm > 0)) return say(HOLE_ASK);
+
+  // Which way: "front to back" / "side to side" / "from the bottom"; otherwise top to bottom.
+  const params: Record<string, string | number> = { mm: Math.round(mm * 100) / 100 };
+  const from = c.match(/\bfrom\s+(?:the\s+)?(top|above|bottom|underneath|below|underside|front|back|rear|left|right|side)\b/);
+  const FROM: Record<string, [string, string]> = { top: ["z", "max"], above: ["z", "max"], bottom: ["z", "min"], underneath: ["z", "min"], below: ["z", "min"], underside: ["z", "min"], front: ["y", "min"], back: ["y", "max"], rear: ["y", "max"], left: ["x", "min"], right: ["x", "max"], side: ["x", "max"] };
+  if (from) { [params.axis, params.side] = FROM[from[1]]; }
+  else if (/\bfront\s+to\s+back\b|\bback\s+to\s+front\b|\bthrough\s+the\s+(?:front|back)\b/.test(c)) params.axis = "y";
+  else if (/\bside\s+to\s+side\b|\bleft\s+to\s+right\b|\bright\s+to\s+left\b|\bthrough\s+the\s+side/.test(c)) params.axis = "x";
+  if (depth !== undefined) params.depth = Math.round(depth * 100) / 100;
+  const how = depth !== undefined ? ` ${params.depth} mm deep` : "";
+  return { kind: "edit", ops: [{ name: "hole", params, say: `cut a ${params.mm} mm hole${how} in the middle` }], copy, unclear: [] };
+}
+
+// Answer to "How wide should the hole be?": a bare size ("8mm", "make it 8", "about 6 mm") joined onto
+// the original request, so it keeps what it said about depth and direction.
+export function answerToHoleSize(text: string, original: string): string | null {
+  const t = text.trim().toLowerCase().replace(/[.!]+$/, "");
+  const m = t.match(new RegExp(String.raw`^(?:ok(?:ay)?[, ]+)?(?:(?:make it|let's say|lets say|about|around|maybe|say|just|like)\s+)*${NUM}\s*${UNIT}?(?:\s+(?:wide|across|in\s+diameter|diameter|please))*$`));
+  if (!m) return null;
+  const mm = toMm(parseFloat(m[1]), m[2]);
+  return `${original.replace(/[.!?]+$/, "")}, ${Math.round(mm * 100) / 100}mm wide`;
+}
+
 // Things people ask of a model that these tools can't do: reshaping it into
 // something else, making it fit a named object, adding holes or text, rounding
 // edges. Only checked once nothing above understood the message, and only on
@@ -647,6 +712,9 @@ export function parseModelCommand(message: string): ModelCommand | null {
   if (new RegExp(String.raw`^(?:(?:ok(?:ay)?|now|please|can you|could you|just)\s+)*(?:delete|remove|erase|get\s+rid\s+of)\s+(?:this|that|the\s+(?:selected|picked|highlighted|chosen)|the\s+selection)(?:\s+${PART_WORDS})?(?:\s+(?:please|now))?\s*[.!?]?$`).test(cleaned)) {
     return { kind: "edit", ops: [{ name: "delete-part", params: {}, say: "removed it" }], copy, unclear: [] };
   }
+
+  const hole = parseHole(cleaned, copy);
+  if (hole) return hole;
 
   const ops: ToolOp[] = [];
   const unclear: string[] = [];
