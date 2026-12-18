@@ -225,6 +225,16 @@ has its own detailed one-time setup doc:
 want day to day. `npm start` runs the compiled build (`npm run build`
 first) instead.
 
+## Licence
+
+N.O.A.H. is free for personal use, hobby projects, study, research and non-commercial
+organisations (charities, schools, public bodies) under the
+[PolyForm Noncommercial License 1.0.0](LICENSE). You can use it, change it and share your changes
+for those purposes. Commercial use is not allowed without the author's permission.
+
+This covers Noah's own code only. Ollama, SearXNG, Whisper, Kokoro, insightface and the other tools
+and models Noah uses keep their own licences.
+
 ## Security assumption
 
 Noah has **no authentication**, so he only listens on this PC: the server,
