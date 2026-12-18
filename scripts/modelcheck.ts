@@ -1,7 +1,7 @@
 // Checks how messages about a model are read. No Noah, Ollama or Python needed:
 //   npx tsx scripts/modelcheck.ts
 import {
-  answerToHoleSize, HOLE_QUESTION,
+  answerToHoleSize, HOLE_QUESTION, answerToAddSize, answerToRoundSize, ADD_QUESTION, ROUND_QUESTION,
   fitTargetOf, checkSizeAnswer, parseModelCommand, nextCopyName, safeModelName,
   modelWords, swapReferentForIt, cleanLook, isBodyTarget, replaceEditOffer, answerToWhichHalf, WHICH_HALF_QUESTION,
   pointedAtPart, pointsAtAPart, opsForSelection, readPickWording } from "../modelEdit";
@@ -88,7 +88,7 @@ expect("download it as stl", "download:stl");
 // Things the tools can't do get an honest answer instead of a guess
 for (const w of ["make this fit an MSI RTX 3060 Ti X Trio", "can you make it fit my graphics card",
   "turn it into a vase", "convert this into a phone stand",
-  "hollow it out", "round the corners", "round off the edges", "make the walls thicker", "engrave my name on it"]) expect(w, "cannot");
+  "hollow it out", "chamfer the edges", "make the walls thicker", "engrave my name on it"]) expect(w, "cannot");
 // Holes: one round hole in the middle
 expect("put a 10mm hole in the middle", "hole:mm=10");
 expect("drill a 6 mm hole through it", "hole:mm=6");
@@ -103,11 +103,41 @@ expect("put a 6mm hole through it front to back", "hole:mm=6,axis=y");
 expect("put a 6mm hole through it side to side", "hole:mm=6,axis=x");
 expect("edit this file so it has a 12mm hole in the middle", "hole:mm=12");
 expect("put a hole in the middle", "ask");
+expect("add a hold in the middle of this", "ask");
+expect("add a 10mm hold in the middle", "hole:mm=10");
+expect("hold it in the middle", null);
 expect("drill a hole in it", "ask");
 expect("add a hole in the middle", "ask");
 expect("put holes in each corner", "ask");
 expect("drill 4 holes in it", "ask");
 expect("put a 5mm hole near the edge", "ask");
+// Adding a shape
+expect("add a 20mm cylinder on top", "add:shape=cylinder,d=20,h=20,axis=z,side=max");
+expect("add a 10mm wide, 25mm tall cylinder on top", "add:shape=cylinder,d=10,h=25,axis=z,side=max");
+expect("stick a 6mm peg 15mm tall on the bottom", "add:shape=cylinder,d=6,h=15,axis=z,side=min");
+expect("add a 30 x 30 x 5mm plate to the bottom", "add:shape=box,a=30,b=30,c=5,axis=z,side=min");
+expect("put a 20x10x5 block on top of it", "add:shape=box,a=20,b=10,c=5,axis=z,side=max");
+expect("add a 20mm cube on the left", "add:shape=box,a=20,b=20,c=20,axis=x,side=min");
+expect("add a 12mm ball on the right side", "add:shape=sphere,d=12,axis=x,side=max");
+expect("attach a 2cm sphere to the front", "add:shape=sphere,d=20,axis=y,side=min");
+expect("add a block on top", "ask");
+expect("add a plate on the bottom 30x30", "ask");
+expect("add a cylinder to it", "ask");
+expect("add a ball to the top", "ask");
+expect("add a cylinder with a radius of 5mm and a height of 12mm on top", "add:shape=cylinder,d=10,h=12,axis=z,side=max");
+expect("add a block of cheese to my shopping list", null);
+expect("add a ball", null);
+// Rounding edges
+expect("round the edges by 2mm", "round:mm=2");
+expect("round off the corners 3mm", "round:mm=3");
+expect("fillet the edges with a 1.5mm radius", "round:mm=1.5");
+expect("put a 2mm radius on the edges", "round:mm=2");
+expect("curve the edges 4mm", "round:mm=4");
+expect("make the edges rounded, 2 mm", "round:mm=2");
+expect("round the corners", "ask");
+expect("make the edges smooth", "ask");
+expect("round it off", "ask");
+expect("round the edges of it by 2cm", "round:mm=20");
 // ...and none of these are new holes
 expect("fill the holes", "repair:");
 expect("make the hole 8mm wide", "cannot");   // only meaningful with the hole picked (see pointedAtPart)
@@ -276,6 +306,8 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
   eq("multi: a size is not a part number", wording("make 5 mm taller"), null);
   eq("multi: a size is not a part number (2)", wording("make it 2 mm taller"), null);
   eq("multi: a number above the count is a size, not a pick", wording("make 20 taller"), null);
+  eq("multi: block on 1", wording("add a 10mm cylinder on top of 2"), null);
+  eq("multi: round the edges of 1 and 2", wording("round the edges of 1 and 2 by 2mm"), ["round the edges of it by 2mm", [1, 2]]);
   eq("multi: hole in 1 and 2", wording("put a 6mm hole in 1 and 2"), ["put a 6mm hole in it", [1, 2]]);
   eq("multi: hole in 2", JSON.stringify(readPickWording("drill a hole in 2", 3)), JSON.stringify({ text: "drill a hole in it", numbers: [2] }));
   eq("multi: a single digit past the count is a missing part", wording("make 7 taller"), "problem");
@@ -313,6 +345,18 @@ eq("hole answer: keeps the depth said before", answerToHoleSize("make it 6", "dr
 eq("hole answer: 2cm", answerToHoleSize("about 2 cm.", "put a hole in the middle"), "put a hole in the middle, 20mm wide");
 eq("hole answer: something else isn't one", answerToHoleSize("make it taller", "put a hole in the middle"), null);
 eq("hole answer: ... and reads back as a hole", (parseModelCommand(answerToHoleSize("8mm", "put a hole in the middle")!)?.ops[0].params.mm), 8);
+eq("add answer: a size", answerToAddSize("30 x 30 x 5mm", "add a block on top"), "add a block on top, 30 x 30 x 5mm");
+eq("add answer: reads back", parseModelCommand(answerToAddSize("30 x 30 x 5mm", "add a block on top")!)?.ops[0].params.c, 5);
+eq("add answer: cylinder", parseModelCommand(answerToAddSize("10mm wide, 20mm tall", "add a cylinder on top")!)?.ops[0].params.h, 20);
+eq("add answer: ball", parseModelCommand(answerToAddSize("12mm", "add a ball on top")!)?.ops[0].params.d, 12);
+eq("add answer: a cube", parseModelCommand(answerToAddSize("12", "add a cube on top")!)?.ops[0].params.a, 12);
+eq("add answer: something else", answerToAddSize("make it taller", "add a block on top"), null);
+eq("add question wording", ADD_QUESTION.test(parseModelCommand("add a block on top")!.question ?? ""), true);
+eq("round answer", answerToRoundSize("2mm", "round the edges"), "round the edges, 2mm radius");
+eq("round answer: reads back", parseModelCommand(answerToRoundSize("3", "round the corners")!)?.ops[0].params.mm, 3);
+eq("round answer: a size with a word", answerToRoundSize("about 2 mm", "round the edges"), "round the edges, 2mm radius");
+eq("round answer: something else", answerToRoundSize("make it taller", "round the edges"), null);
+eq("round question wording", ROUND_QUESTION.test(parseModelCommand("round the edges")!.question ?? ""), true);
 eq("hole question matches its own wording", HOLE_QUESTION.test(parseModelCommand("put a hole in the middle")!.question ?? ""), true);
 // a hole on picked parts goes to the tool with the picks
 {

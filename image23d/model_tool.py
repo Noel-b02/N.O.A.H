@@ -482,6 +482,147 @@ def op_hole(mesh, p):
     return from_manifold(m), "; ".join(notes) + note
 
 
+def _basis_for(d):
+    """Two unit vectors across a direction, lined up with the model's axes when the direction is one."""
+    d = np.asarray(d, dtype=float)
+    k = int(np.argmax(np.abs(d)))
+    if abs(d[k]) > 0.999:
+        a = np.array([[0, 1, 0], [1, 0, 0], [1, 0, 0]][k], dtype=float)
+        b = np.array([[0, 0, 1], [0, 0, 1], [0, 1, 0]][k], dtype=float)
+        return a, b
+    a = np.cross(d, [0.0, 0.0, 1.0] if abs(d[2]) < 0.9 else [1.0, 0.0, 0.0])
+    a /= np.linalg.norm(a)
+    return a, np.cross(d, a)
+
+
+def _side_word(out):
+    k = int(np.argmax(np.abs(out)))
+    if abs(out[k]) < 0.999:
+        return "that face"
+    return {(0, 1): "the right", (0, -1): "the left", (1, 1): "the back", (1, -1): "the front", (2, 1): "the top", (2, -1): "the bottom"}[(k, 1 if out[k] > 0 else -1)]
+
+
+def op_add(mesh, p):
+    """Joins a simple solid (block, cylinder or ball) onto the middle of a side, or of each picked face, section or piece."""
+    import manifold3d
+    shape = p["shape"]
+    try:
+        specs = mesh_parts.hole_specs(mesh, p)              # the same "middle of ..." spots a hole goes
+    except mesh_parts.PartError as e:
+        raise ToolError(str(e))
+
+    def num(key):
+        v = float(p[key])
+        if not (0.1 <= v <= 5000):
+            raise ToolError("Sizes have to be between 0.1 mm and 5000 mm.")
+        return v
+    if shape == "box":
+        A, B, C = num("a"), num("b"), num("c")
+        desc = f"{A:g} × {B:g} mm block sticking out {C:g} mm"
+    elif shape == "cylinder":
+        D, H = num("d"), num("h")
+        desc = f"{D:g} mm wide, {H:g} mm tall cylinder"
+    elif shape == "sphere":
+        D = num("d")
+        desc = f"{D:g} mm ball"
+    else:
+        raise ToolError(f"I can add a block, a cylinder or a ball, not a {shape}.")
+
+    mesh, m, note = solid_for_cutting(mesh)
+    before = len(m.decompose())
+    notes = []
+    for s in specs:
+        out = -np.asarray(s["dir"], dtype=float)
+        point = np.asarray(s["point"], dtype=float)
+        if shape == "box":
+            a, b = _basis_for(out)
+            embed = min(0.5, C / 2.0)
+            R = np.stack([a, b, out], axis=1)
+            t = point + out * ((C - embed) / 2.0)             # C sticks out past the face; the embed is extra, buried in the model
+            piece = manifold3d.Manifold.cube([A, B, C + embed], True).transform(np.hstack([R, t[:, None]]))
+        elif shape == "cylinder":
+            embed = min(0.5, H / 2.0)
+            piece = cylinder_cutter(D / 2.0, H + embed, point - out * embed, out)
+        else:
+            embed = min(1.0, D * 0.15)
+            piece = manifold3d.Manifold.sphere(D / 2.0, 48).translate((point + out * (D / 2.0 - embed)).tolist())
+        if piece is None:
+            raise ToolError("I couldn't build that shape.")
+        m = m + piece
+        notes.append(f"added a {desc} centred on {_side_word(out)} of {s['label'].replace('the middle of ', '')}")
+    if len(m.decompose()) > before:
+        raise ToolError("That would float free of the model: there's nothing at the middle of that side to attach it to (for example an open ring). "
+                        "Pick the flat face or piece you want it on, then say it again.")
+    return from_manifold(m), "; ".join(notes) + note
+
+
+MAX_ROUND_FACES = 12000
+
+
+def drop_slivers(m):
+    """Growing a shape back can leave specks with no volume; take them out so they don't show up as pieces."""
+    import manifold3d
+    parts = m.decompose()
+    keep = [c for c in parts if c.volume() > 1e-3]
+    if len(keep) == len(parts) or not keep:
+        return m
+    return manifold3d.Manifold.compose(keep)
+
+
+def _rounded_solid(mesh, r, label):
+    """Rounds the outside edges and corners of one closed solid by radius r: shrink it by a ball of that
+    radius, then grow it back, which leaves flat faces exactly flat. Inside corners stay sharp."""
+    import manifold3d
+    if len(mesh.faces) > MAX_ROUND_FACES:
+        raise ToolError(f"{label.capitalize()} has {len(mesh.faces):,} faces, which is too detailed to round in a sensible time (the limit is {MAX_ROUND_FACES:,}). "
+                        "Say \"simplify it\" first, then ask again.")
+    mesh, m, note = solid_for_cutting(mesh)
+    segs = 16 if len(mesh.faces) <= 6000 else 12
+    ball = manifold3d.Manifold.sphere(r, segs)
+    lo, hi = mesh.bounds
+    thinnest = float(min(hi - lo))
+    eroded = m.minkowski_difference(ball)
+    if eroded.is_empty():
+        raise ToolError(f"A {r:g} mm radius is too big for {label}: it's only {thinnest:.1f} mm across at its thinnest. Try {max(thinnest / 2.0 * 0.8, 0.2):.1f} mm or less.")
+    if len(eroded.decompose()) != len(m.decompose()):
+        raise ToolError(f"A {r:g} mm radius would eat thin parts of {label} away (anything under {2 * r:g} mm thick). Try a smaller radius.")
+    # Growing it back leaves thousands of slivers; merging the ones within a hair of each other keeps the
+    # surface closed through the clean-up every edit gets (which would otherwise tear it open) and cuts the face count.
+    out = drop_slivers(eroded.minkowski_sum(ball)).simplify(max(0.002, r * 0.002))
+    lost = 1.0 - out.volume() / max(m.volume(), 1e-9)
+    if lost > 0.4:
+        raise ToolError(f"A {r:g} mm radius would remove {lost * 100:.0f}% of {label}. Try a smaller radius.")
+    return out, note
+
+
+def op_round(mesh, p):
+    """Rounds the outside edges of the whole model, or of each picked piece."""
+    r = float(p["mm"])
+    if not (0.1 <= r <= 500):
+        raise ToolError("The rounding radius has to be between 0.1 mm and 500 mm.")
+    try:
+        targets = mesh_parts.piece_targets(mesh, p)
+    except mesh_parts.PartError as e:
+        raise ToolError(str(e))
+    if targets is None:
+        out, note = _rounded_solid(mesh, r, "the model")
+        return from_manifold(out), f"rounded the outside edges and corners with a {r:g} mm radius (inside corners stay sharp){note}"
+    keep = np.ones(len(mesh.faces), dtype=bool)
+    parts = []
+    for label, idx in targets:
+        sub, _ = mesh_parts.submesh(mesh, idx)
+        out, _ = _rounded_solid(sub, r, label)
+        parts.append(from_manifold(out))
+        keep[idx] = False
+    rest = []
+    if keep.any():
+        rest_mesh = trimesh.Trimesh(vertices=mesh.vertices.copy(), faces=mesh.faces[keep], process=False)
+        rest_mesh.remove_unreferenced_vertices()
+        rest = [rest_mesh]
+    names = "; ".join(sorted({t[0] for t in targets}))
+    return trimesh.util.concatenate(rest + parts), f"rounded the outside edges of {names} with a {r:g} mm radius (inside corners stay sharp)"
+
+
 # What a picked part can be given: the same operations, run on that part alone (see mesh_parts.apply_part_op).
 PART_OPS = {"scale-axis": op_scale_axis, "scale-factor": op_scale_factor, "scale-largest": op_scale_largest, "scale-diameter": op_scale_diameter}
 
@@ -517,6 +658,10 @@ def apply_op(mesh, name, p):
         mesh, note = op_cut(mesh, p)
     elif name == "hole":
         mesh, note = op_hole(mesh, p)
+    elif name == "add":
+        mesh, note = op_add(mesh, p)
+    elif name == "round":
+        mesh, note = op_round(mesh, p)
     elif name == "split":
         mesh, note = op_split(mesh, p)
     elif name == "flatten-bottom":

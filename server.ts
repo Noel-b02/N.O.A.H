@@ -16,7 +16,7 @@ import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
-import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, replaceEditOffer, WHICH_HALF_QUESTION, answerToWhichHalf, HOLE_QUESTION, answerToHoleSize, pointedAtPart, pointsAtAPart, opsForSelection, ModelSelection, readPickWording, PART_EDIT_NAMES, looksLikeEdit, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
+import { runModelTool, parseModelCommand, describeModel, modelWords, swapReferentForIt, lookPrompt, cleanLook, isBodyTarget, replaceEditOffer, WHICH_HALF_QUESTION, answerToWhichHalf, HOLE_QUESTION, answerToHoleSize, ADD_QUESTION, ROUND_QUESTION, answerToAddSize, answerToRoundSize, pointedAtPart, pointsAtAPart, opsForSelection, ModelSelection, readPickWording, PART_EDIT_NAMES, looksLikeEdit, sizeText, safeModelName, nextCopyName, sizePrompt, checkSizeAnswer, ObjectSize, MODEL_EXTENSIONS, MeshInfo, ToolOp } from './modelEdit';
 
 dotenv.config();
 
@@ -3511,11 +3511,11 @@ async function runEditTurn(entry: GeneratedModelEntry, ops: ToolOp[], mode: "inp
 // Plain about the limit, and points at what does work, rather than guessing or
 // offering to generate a different model.
 function cannotEditReply(entry: GeneratedModelEntry, topic: "fit" | "other" = "other"): string {
-  const can = 'I can resize it to exact sizes (for example "make it 330mm long" or "make it 10mm taller"), put a round hole in the middle ("put a 10mm hole in the middle"), cut off or keep a side, split it in half, flatten the bottom, flip, rotate or mirror it, simplify or repair it, and then print it or send it to Fusion 360.';
+  const can = 'I can resize it to exact sizes (for example "make it 330mm long" or "make it 10mm taller"), put a round hole in the middle ("put a 10mm hole in the middle"), add a block, cylinder or ball ("add a 20mm cylinder on top"), round the edges ("round the edges by 2mm"), cut off or keep a side, split it in half, flatten the bottom, flip, rotate or mirror it, simplify or repair it, and then print it or send it to Fusion 360.';
   if (topic === "fit") {
     return `I can't work out a fit on my own, because I don't know the size of what "${entry.subject}" has to fit. Tell me the size you need, like "make it 330mm long" or "make the width 140mm", and I'll resize it to match. ${can}`;
   }
-  return `I can't do that to "${entry.subject}" yet: I can't reshape a model into something else or add features like text, slots or rounded edges. ${can}`;
+  return `I can't do that to "${entry.subject}" yet: I can't reshape a model into something else or add text, slots, chamfers or bevels. ${can}`;
 }
 
 // What the general chat model is told when the user has a model of their own open in the viewer.
@@ -3530,7 +3530,7 @@ function openModelRule(entry: GeneratedModelEntry | null, picked?: ModelSelectio
       : `They have clicked one part of it in the viewer: ${pickedLabel}. Changes they ask for apply to that part, not the whole model. `;
   const what = entry.looksLike ? ` (it looks like ${entry.looksLike})` : "";
   const size = entry.info ? `, ${sizeText(entry.info)}` : "";
-  return `The user has the 3D model "${entry.subject}"${what}${size} open in the viewer, so one is loaded. ${pick}You cannot change it yourself: a separate tool does that and replies by itself when the user words a change plainly ("make it 10mm taller", "make it 10% bigger", "split it in half", "keep the top half", "put a 10mm hole in the middle", "repair it") — it did not run for this message. So never say you will resize, cut, scale or edit it, and never ask "want me to do that now?"; if they want a change, tell them to word it like those examples, and don't make up other wordings. It can only resize the whole model, cut, split, flip, rotate, repair, simplify, print or send it to Fusion: not reshape it, change an opening, or add text or colours, or put holes anywhere but the middle. \n\n`;
+  return `The user has the 3D model "${entry.subject}"${what}${size} open in the viewer, so one is loaded. ${pick}You cannot change it yourself: a separate tool does that and replies by itself when the user words a change plainly ("make it 10mm taller", "make it 10% bigger", "split it in half", "keep the top half", "put a 10mm hole in the middle", "add a 20mm cylinder on top", "round the edges by 2mm", "repair it") — it did not run for this message. So never say you will resize, cut, scale or edit it, and never ask "want me to do that now?"; if they want a change, tell them to word it like those examples, and don't make up other wordings. It can only resize the whole model, cut, split, flip, rotate, repair, simplify, print or send it to Fusion: not reshape it, change an opening, or add text or colours, or put holes anywhere but the middle, or add anything but a block, cylinder or ball. \n\n`;
 }
 
 // Looks at a picture of the model and says what it is ("a ring"). Remembered on the model, so the
@@ -3611,7 +3611,8 @@ async function fitReply(entry: GeneratedModelEntry, target: string): Promise<str
 // when the message isn't about it, so normal chat carries on.
 // "Which half should I keep?" was just asked about this model, so "bottom half" is the answer.
 let pendingHalfQuestion: { modelId: string; createdAt: number } | null = null;
-let pendingHoleQuestion: { modelId: string; createdAt: number; original: string } | null = null;   // "How wide should the hole be?"
+// A question about a size ("How wide should the hole be?", "What size should the block be?", "How much should the edges be rounded?"): the next message can be just the size.
+let pendingHoleQuestion: { modelId: string; createdAt: number; original: string; answer: (text: string, original: string) => string | null } | null = null;
 
 async function handleModelTurn(message: string, openModelId?: string | null, picked?: ModelSelection): Promise<ModelTurnReply | null> {
   let text = message.trim();
@@ -3642,8 +3643,8 @@ async function handleModelTurn(message: string, openModelId?: string | null, pic
   }
   pendingHalfQuestion = null;   // only the very next message answers it
   if (pendingHoleQuestion && pendingHoleQuestion.modelId === entry.id && Date.now() - pendingHoleQuestion.createdAt < PENDING_MESH_EDIT_EXPIRY_MS) {
-    const asked = answerToHoleSize(text, pendingHoleQuestion.original);
-    if (asked) { console.log(`[model] Read "${text}" as the answer to "how wide?": "${asked}"`); text = asked; }
+    const asked = pendingHoleQuestion.answer(text, pendingHoleQuestion.original);
+    if (asked) { console.log(`[model] Read "${text}" as the answer to a size question: "${asked}"`); text = asked; }
   }
   pendingHoleQuestion = null;
 
@@ -3695,7 +3696,8 @@ async function handleModelTurn(message: string, openModelId?: string | null, pic
   }
   if (command.kind === "ask") {
     if (command.question && WHICH_HALF_QUESTION.test(command.question)) pendingHalfQuestion = { modelId: entry.id, createdAt: Date.now() };
-    if (command.question && HOLE_QUESTION.test(command.question)) pendingHoleQuestion = { modelId: entry.id, createdAt: Date.now(), original: text };
+    const sizeAnswer = !command.question ? null : HOLE_QUESTION.test(command.question) ? answerToHoleSize : ADD_QUESTION.test(command.question) ? answerToAddSize : ROUND_QUESTION.test(command.question) ? answerToRoundSize : null;
+    if (sizeAnswer) pendingHoleQuestion = { modelId: entry.id, createdAt: Date.now(), original: text, answer: sizeAnswer };
     return { response: command.question ?? "Could you say a bit more about what to change?" };
   }
   if (command.kind === "cannot") {
