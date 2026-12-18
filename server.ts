@@ -917,6 +917,13 @@ const SPEECH_SERVICE_DIR = process.env.SPEECH_SERVICE_DIR || path.join(process.c
 const SPEECH_SERVICE_PORT = process.env.SPEECH_SERVICE_PORT ?? "5001";
 const SPEECH_SERVICE_AUTOSTART = (process.env.SPEECH_SERVICE_AUTOSTART ?? "true").toLowerCase() !== "false";
 
+// A service started with piped output: its lines go to this process's output, so they
+// still reach the console or the launcher's log like before.
+function pipeServiceOutput(child: ChildProcess): void {
+  child.stdout?.on("data", (d) => process.stdout.write(d));
+  child.stderr?.on("data", (d) => process.stderr.write(d));
+}
+
 let speechServiceProcess: ChildProcess | null = null;
 
 function getVenvPythonPath(baseDir: string): string {
@@ -961,22 +968,21 @@ async function startSpeechService(): Promise<void> {
 
   console.log(`[speech] Starting speech service (${pythonPath})...`);
 
-  // detached: true (Windows: CREATE_NEW_PROCESS_GROUP) is the same
-  // convention every other background process launch in this file already
-  // uses (ollama serve, Docker Desktop, Fusion 360, Bambu Connect) — this
-  // was the one spawn that didn't have it, and the one spawn that shares
-  // the console via stdio: "inherit" rather than "ignore" (needed here so
-  // the speech service's logs show up inline, unlike those fire-and-forget
-  // launches). Without its own process group, a child sharing the parent's
-  // console on Windows sits in the same Ctrl+C signal group as the parent
-  // — and uvicorn/asyncio's own startup on Windows is a known trigger for
-  // a spurious console Ctrl+C event, which is exactly what was killing the
-  // whole `tsx watch server.ts` process right after this log line.
+  // The service must not share this process's console: a child on the same console
+  // sits in the same Ctrl+C signal group, and uvicorn/asyncio's own startup on
+  // Windows is a known trigger for a spurious console Ctrl+C event, which was
+  // killing the whole `tsx watch server.ts` process right after this log line.
+  // `detached: true` fixed that, but a detached process has no console at all, so
+  // the venv's python.exe (which starts the real Python) made Windows open a
+  // visible terminal for it, left open for as long as Noah ran. windowsHide: true
+  // instead gives it a console of its own that has no window. Output is piped in
+  // rather than inherited, so it doesn't share this console either.
   speechServiceProcess = spawn(
     pythonPath,
     ["-m", "uvicorn", "server:app", "--host", "127.0.0.1", "--port", SPEECH_SERVICE_PORT],
-    { cwd: SPEECH_SERVICE_DIR, stdio: "inherit", detached: true }
+    { cwd: SPEECH_SERVICE_DIR, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" }
   );
+  pipeServiceOutput(speechServiceProcess);
 
   speechServiceProcess.on("error", (err) => {
     console.warn(`[speech] Failed to start speech service: ${err.message}`);
@@ -992,7 +998,7 @@ async function startSpeechService(): Promise<void> {
 function stopSpeechService(): void {
   if (speechServiceProcess && !speechServiceProcess.killed) {
     console.log("[speech] Stopping speech service...");
-    speechServiceProcess.kill();
+    killProcessTree(speechServiceProcess);
   }
 }
 
@@ -1096,20 +1102,21 @@ async function startVisionService(): Promise<void> {
 
   console.log(`[vision] Starting vision service (${pythonPath})...`);
 
-  // detached: true from the start — a missing detached: true on the speech
-  // service's original spawn caused a spurious console Ctrl+C to kill the
-  // whole tsx watch process group on Windows (see startSpeechService above).
+  // Own hidden console, output piped (see startSpeechService above for why).
   visionServiceProcess = spawn(
     pythonPath,
     ["-m", "uvicorn", "server:app", "--host", "127.0.0.1", "--port", VISION_SERVICE_PORT],
     {
       cwd: VISION_SERVICE_DIR,
-      stdio: "inherit",
-      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      detached: process.platform !== "win32",
       // Camera chosen in Settings (falls back to VISION_CAMERA_INDEX / 0).
       env: { ...process.env, VISION_CAMERA_INDEX: String(currentCameraIndex()) }
     }
   );
+
+  pipeServiceOutput(visionServiceProcess);
 
   visionServiceProcess.on("error", (err) => {
     console.warn(`[vision] Failed to start vision service: ${err.message}`);
