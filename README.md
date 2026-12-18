@@ -194,7 +194,14 @@ memories/          conversation history/recall (gitignored — personal data)
 
 ## Setup
 
-On Windows, clone the repo and run `setup.ps1`:
+**Easiest way (Windows, starting from nothing):** download `Install-Noah.cmd` and
+`install-noah.ps1` into the same folder and double-click `Install-Noah.cmd`. It
+checks for Git, Node.js, Ollama and Python 3.12, offers to install any that are
+missing (it asks first and shows each command), downloads Noah, and runs
+`setup.ps1` for you. Both files are plain text, so you can read them first. It is
+safe to run again, and `-DryRun` shows what it would do without changing anything.
+
+Or, if you already have the tools, clone the repo and run `setup.ps1`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File setup.ps1

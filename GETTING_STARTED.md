@@ -7,8 +7,15 @@ installing Ollama and pulling the models Noah expects.
 
 ## Quick setup (Windows)
 
-Install Node.js, [Ollama](https://ollama.com/download) and, for voice or
-pictures, Python 3.12. Then:
+**Starting from nothing?** Download `Install-Noah.cmd` and `install-noah.ps1`
+from this repo into one folder and double-click `Install-Noah.cmd`. It checks for
+Git, Node.js, Ollama and Python 3.12, offers to install what's missing (asking
+first, and showing each command), downloads Noah into `N.O.A.H` in your user
+folder, and runs `setup.ps1` for you. Add `-DryRun` to see what it would do, or
+`-Folder C:\Noah` to choose where he goes (keep him out of OneDrive).
+
+**Already have the tools?** Install Node.js, [Ollama](https://ollama.com/download)
+and, for voice or pictures, Python 3.12. Then:
 
 ```powershell
 git clone https://github.com/Noel-b02/N.O.A.H.git
