@@ -440,6 +440,92 @@ def apply_part_op(mesh, p, ops):
     return "; ".join(notes)
 
 
+# ---------- where a drilled hole goes ----------
+
+_AXIS = {"x": 0, "y": 1, "z": 2}
+
+
+def _unit(v):
+    v = np.asarray(v, dtype=float)
+    n = float(np.linalg.norm(v))
+    return v / n if n > 1e-9 else v
+
+
+def _hole_spec(vertices, face_point, direction_in, label):
+    """A hole starting at `face_point` and going `direction_in` (a unit vector pointing into the material):
+    how far the material goes that way, and how wide the piece is across it."""
+    d = _unit(direction_in)
+    extent = float((vertices @ d).max() - float(face_point @ d))
+    a = _unit(np.cross(d, [1.0, 0.0, 0.0] if abs(d[0]) < 0.9 else [0.0, 1.0, 0.0]))
+    b = np.cross(d, a)
+    width = float(min(np.ptp(vertices @ a), np.ptp(vertices @ b)))
+    return {"label": label, "point": np.asarray(face_point, dtype=float), "dir": d, "extent": max(extent, 0.0), "width": width}
+
+
+def _middle_spec(vertices, axis, side, label):
+    """The middle of a box-shaped region, drilled along X, Y or Z from the min or max side."""
+    lo, hi = vertices.min(axis=0), vertices.max(axis=0)
+    i = _AXIS[axis]
+    point = (lo + hi) / 2.0
+    d = np.zeros(3)
+    if side == "min":
+        point[i], d[i] = lo[i], 1.0
+    else:
+        point[i], d[i] = hi[i], -1.0
+    return _hole_spec(vertices, point, d, label)
+
+
+def hole_specs(mesh, p):
+    """Where to drill: [(spec)] for the whole model (its middle) or for each picked part/piece."""
+    axis = p.get("axis", "z")
+    if axis not in _AXIS:
+        raise PartError(f"I don't know which way '{axis}' is.")
+    side = p.get("side", "max")
+    targets = parse_targets(p.get("targets"))
+    if not targets:
+        return [_middle_spec(np.asarray(mesh.vertices), axis, side, "the middle of the model")]
+
+    found = find_parts(mesh)
+    out, seen = [], set()
+    many = len(targets) > 1
+    for t in targets:
+        n = t.get("n")
+        name = f"part {n}" if many and n else None
+        try:
+            scope, ident, idx, what, kind = _resolve(found, t["scope"], int(t["part"]))
+        except PartError as e:
+            raise PartError(f"Part {n}: {e}" if name else str(e))
+        if (scope, ident) in seen or len(idx) == 0:
+            continue
+        seen.add((scope, ident))
+        label = (name or what) if scope == "part" else (name or "that piece")
+        if scope == "piece":
+            out.append(_middle_spec(mesh.vertices[np.unique(mesh.faces[idx].ravel())], axis, side, f"the middle of {label}"))
+            continue
+        part = found.parts[ident]
+        pid = part["piece"]
+        piece_faces = found.faces_of_piece(pid) if pid >= 0 else np.arange(len(mesh.faces))
+        V = mesh.vertices[np.unique(mesh.faces[piece_faces].ravel())]
+        if kind == "flat":
+            tri = mesh.triangles_center[idx]
+            area = mesh.area_faces[idx]
+            c = (tri * area[:, None]).sum(axis=0) / max(float(area.sum()), 1e-9)
+            n_vec = _unit(part["normal"])
+            inward = n_vec if float(((V.min(axis=0) + V.max(axis=0)) / 2.0 - c) @ n_vec) > 0 else -n_vec
+            out.append(_hole_spec(V, c, inward, f"the middle of {label}"))
+        elif kind == "round" and not part.get("hole"):
+            ax = _unit(part["axis"])
+            if ax[2] < -1e-6 or (abs(ax[2]) <= 1e-6 and ax[0] < 0):
+                ax = -ax                                   # drill from the end that faces up (or right)
+            c = np.array(part["centre"], dtype=float)
+            top = float((V @ ax).max())
+            out.append(_hole_spec(V, c + ax * (top - float(c @ ax)), -ax, f"the middle of {label}"))
+        else:
+            raise PartError(f"{label.capitalize() if name else 'That'} isn't a flat face or a round section, so I can't tell where its middle is. "
+                            "Pick a flat face, a round section, or a whole piece.")
+    return out
+
+
 def _radial_scale(mesh, idx, part, factor):
     axis = np.array(part["axis"], dtype=float)
     centre = np.array(part["centre"], dtype=float)
