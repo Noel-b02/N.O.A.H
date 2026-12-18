@@ -11,9 +11,11 @@ import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSumm
 import { webSearch, WebSearchResult } from './search';
 import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
-import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, Intent } from "./backgroundPrompts";
+import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, claimPrompt, parseClaim, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
-import { agentModeNote, dropStrayGenerationOffer, repeatsPrevious, lastAssistantLine, notAgainNote, NOTHING_NEW_REPLY } from './chatReplies';
+import { agentModeNote, dropStrayGenerationOffer, repeatsPrevious, lastAssistantLine, notAgainNote, NOTHING_NEW_REPLY,
+  isSearchPromise, withoutSearchPromises, ALREADY_SEARCHED_NOTE, searchFallbackReply, isSearchProgressQuestion, searchProgressReply,
+  claimSentences, claimBacked, withoutFalseClaim, ClaimKind, Ran } from './chatReplies';
 import { lessonStore, lessonLine } from './lessons';
 import { writeFileSafely, backupJson, loadJsonSafely, clipForRecall } from './storage';
 import { createRecall } from './recall';
@@ -3577,6 +3579,27 @@ function cannotEditReply(entry: GeneratedModelEntry, topic: "fit" | "other" = "o
   return `I can't do that to "${entry.subject}" yet: I can't reshape a model into something else or add text, slots, chamfers or bevels. ${can}`;
 }
 
+// The query and top results out of a "--- WEB SEARCH RESULTS FOR ..." block that was put in the prompt.
+function searchQueryUsed(context: string): string {
+  return context.match(/--- WEB SEARCH RESULTS FOR "([^"]*)" ---/)?.[1] ?? "that";
+}
+function searchResultsIn(context: string): { title: string; url: string }[] {
+  const body = context.split(/--- WEB SEARCH RESULTS FOR "[^"]*" ---\n/)[1]?.split("\n--- END WEB SEARCH RESULTS ---")[0] ?? "";
+  return body.split(/\n\n/).map(block => {
+    const lines = block.split("\n");
+    return { title: (lines[0] ?? "").replace(/^\d+\.\s*/, ""), url: lines[lines.length - 1] ?? "" };
+  }).filter(r => r.title && /^https?:/.test(r.url));
+}
+
+// Every reply the claim check changed, kept in a file of its own: noah.log starts again at each launch,
+// so without this there is no record of what the model really said.
+function recordClaim(kind: ClaimKind, before: string, after: string) {
+  try {
+    fs.mkdirSync(path.join(__dirname, "logs"), { recursive: true });
+    fs.appendFileSync(path.join(__dirname, "logs", "claims.log"), JSON.stringify({ at: new Date().toISOString(), kind, before, after }) + "\n");
+  } catch { /* the record is a bonus, never a reason to fail a reply */ }
+}
+
 // The one folder the file tools can reach, read from mcp-servers.json, so what Noah says about
 // agent mode matches what it can really do. null when no file tools are set up.
 function filesystemToolFolder(): string | null {
@@ -5286,6 +5309,13 @@ app.post('/api/chat', async (req, res) => {
     requestInFlight = false;
     return res.json({ response: reply, hasProposedChanges: false });
   };
+  // "How is the search coming along?" A search is done before Noah replies, so none is ever in
+  // progress. The labeller called this a question about his services ("Search is online and
+  // ready"), so it is answered here instead.
+  if (isSearchProgressQuestion(message) && !hasAttachedImage) {
+    console.log("[search] A question about a search in progress — nothing is running, saying so.");
+    return lessonReply(searchProgressReply(lastAssistantLine(conversationHistory)));
+  }
   // Only ever the message said just before this one: some are answered without
   // being labelled, and a lesson about an older one would be wrong.
   const lastSaid = [...conversationHistory].reverse().find(h => h.startsWith("User"))?.replace(/^User[^:]*:\s*/, "");
@@ -7114,7 +7144,8 @@ Now generate code for this request: "${message}"`;
       return res.json({ response: visionReply, hasProposedChanges: false });
     }
 
-    const recentHistory = conversationHistory.slice(-20).join("\n");
+    // Empty "Searching... now" promises are left out: the model copies them, even with results in front of it.
+    const recentHistory = withoutSearchPromises(conversationHistory.slice(-20)).join("\n");
 
     let recallContext = "";
     if (isRecallQuery) {
@@ -7493,6 +7524,27 @@ Now generate code for this request: "${message}"`;
       console.log(aiResponse);
     }
 
+    // Does the reply say Noah is doing, or has done, something? The sentences that might are picked
+    // out by pattern; the 4B says what kind of thing they claim. What really ran is known here, so
+    // a claim nothing backs can be put right (a search is run; anything else is replaced).
+    const claimMemo = new Map<string, ClaimKind>();
+    const judgeClaim = async (reply: string): Promise<ClaimKind> => {
+      const sentences = claimSentences(reply);
+      if (!sentences.length) return "NONE";
+      const key = sentences.join("\n");
+      const known = claimMemo.get(key);
+      if (known) return known;
+      let kind: ClaimKind = "NONE";
+      try {
+        kind = parseClaim(await callOllamaModel(claimPrompt({ message, sentences }), 5, CHAT_MODEL, 20000, 0)) ?? "NONE";
+      } catch (err: any) {
+        console.log(`[claim] check failed (${err.message}) — leaving the reply as it is`);
+      }
+      claimMemo.set(key, kind);
+      if (kind !== "NONE") console.log(`[claim] The reply says it is doing or has done something (${kind}): ${sentences.join(" / ").slice(0, 200)}`);
+      return kind;
+    };
+    let searchedThisTurn = recallContext.includes("--- WEB SEARCH RESULTS FOR");
     const searchMatch = !mcpToolMatch ? aiResponse.match(SEARCH_TAG_PATTERN) : null;
     const soundsUncertain = !mcpToolMatch && isPlainChatTurn && !searchMatch && UNCERTAINTY_PATTERN.test(aiResponse);
     // "Let me search for that data now." / "I'm checking the Met Office
@@ -7501,13 +7553,34 @@ Now generate code for this request: "${message}"`;
     // prompt now says to use the tag instead; if the model still announces
     // or offers a search, do it rather than leave the promise hanging.
     const PROMISED_SEARCH_PATTERN = /\b(?:let me|i'?ll|i will|i'?m going to|i'?m|i am|would you like me to|do you want me to|want me to|shall i|should i)\s+(?:quickly\s+|now\s+|go and\s+|try\s+(?:and\s+)?)?(?:search(?:ing)?|look(?:ing)?\s+(?:it\s+|that\s+|this\s+)?up|look(?:ing)?\s+(?:online|into (?:it|that|this))|check(?:ing)?\s+(?:online|the\s+(?:web|internet|met office|bbc|forecast|latest|sources?|websites?|sites?|links?))|do(?:ing)?\s+a\s+(?:web\s+|quick\s+)?search|run(?:ning)?\s+a\s+(?:web\s+|quick\s+)?search)\b/i;
-    const promisedSearch = !mcpToolMatch && !searchMatch && !soundsUncertain && searchAllowed && PROMISED_SEARCH_PATTERN.test(aiResponse);
+    // The search for this message already ran (its results are in the prompt) but the reply is still
+    // "Searching... now": seen live, twice. Ask again, with the results, instead of searching a second time.
+    const searchAlreadyRan = recallContext.includes("--- WEB SEARCH RESULTS FOR");
+    if (searchAlreadyRan && !mcpToolMatch && !searchMatch && (isSearchPromise(aiResponse) || PROMISED_SEARCH_PATTERN.test(aiResponse))) {
+      console.log("[search] The reply promised a search that had already run — asking again with the results.");
+      if (canStream) streamWrite({ type: "reset", status: "One moment..." });
+      let again = "";
+      try {
+        again = (await callOllamaModel(fullPrompt + ALREADY_SEARCHED_NOTE, isComplex ? 3000 : 400, selectedModel, 90000, 0.3)).trim();
+      } catch (err: any) {
+        console.warn("[search] The retry failed:", err.message);
+      }
+      aiResponse = again && !isSearchPromise(again) && !PROMISED_SEARCH_PATTERN.test(again) && !/\[(SEARCH|MCP_TOOL):/.test(again)
+        ? again
+        : searchFallbackReply(searchQueryUsed(recallContext), searchResultsIn(recallContext));
+    }
+    const promisedByPattern = PROMISED_SEARCH_PATTERN.test(aiResponse) || isSearchPromise(aiResponse);
+    // Wordings the patterns don't know: the 4B says whether the reply claims a search.
+    const promisedByJudge = !promisedByPattern && !mcpToolMatch && !searchMatch && !soundsUncertain && searchAllowed && !searchAlreadyRan && !searchedThisTurn
+      && (await judgeClaim(aiResponse)) === "SEARCH";
+    const promisedSearch = !mcpToolMatch && !searchMatch && !soundsUncertain && searchAllowed && !searchAlreadyRan && (promisedByPattern || promisedByJudge);
 
     if (searchMatch || soundsUncertain || promisedSearch) {
       // Whatever was streamed (nothing for a tag; the unsure answer for
       // soundsUncertain; "let me search" for promisedSearch) is replaced by
       // the answer from the search results.
       if (canStream) streamWrite({ type: "reset", status: "Searching the web..." });
+      searchedThisTurn = true;
       let searchQuery: string;
       if (searchMatch) {
         searchQuery = searchMatch[1].trim();
@@ -7555,6 +7628,11 @@ Now generate code for this request: "${message}"`;
       console.log("FINAL AI RESPONSE AFTER SEARCH:");
       console.log(aiResponse);
 
+      // Told to answer from the results, it can still say "Searching... now": say what was found instead.
+      if (isSearchPromise(aiResponse)) {
+        console.warn("[search] The answer after the search was another promise to search — summarising the results instead.");
+        aiResponse = searchFallbackReply(searchQuery, results);
+      }
       // Safety net: never show a raw search tag. Strip it, and if nothing's
       // left, say what happened instead.
       if (SEARCH_TAG_PATTERN.test(aiResponse)) {
@@ -7678,6 +7756,22 @@ Now generate code for this request: "${message}"`;
         aiResponse = what
           ? `I haven't started that yet. Want me to ${madeInReply.kind === "3D" ? "make" : "generate"} ${what}?`
           : `I haven't actually started anything. Tell me what you'd like — for example "make a 3D model of a fox" or "generate a picture of a fox" — and I'll make it.`;
+      }
+    }
+
+    // The catch-all: a reply that still says Noah is doing or has done something nothing did. The
+    // nets above handle the claims we knew the wording of; this asks the 4B about the rest. What
+    // is left is the plain truth, and that is what goes into the chat history too, so it can't be
+    // copied next turn.
+    if (!madeInReply && !wantsModification && !hasAnyProposal && !isPureJsonResponse && !/\[(SEARCH|MCP_TOOL):/.test(aiResponse)) {
+      const claim = await judgeClaim(aiResponse);
+      const ran: Ran = { search: searchedThisTurn, tool: !!mcpToolMatch, data: /^--- (?!NOTE)[A-Z]/m.test(recallContext) };
+      if (!claimBacked(claim, ran)) {
+        const honest = withoutFalseClaim(aiResponse, claim);
+        console.log(`[claim] Nothing ran for that (${claim}) — the reply is changed to say so.`);
+        recordClaim(claim, aiResponse, honest);
+        if (canStream) streamWrite({ type: "reset", status: "One moment..." });
+        aiResponse = honest;
       }
     }
 
