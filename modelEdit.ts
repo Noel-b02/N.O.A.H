@@ -431,7 +431,9 @@ export type PickWording = { text: string; numbers: number[] | null } | { problem
 const NUM_LIST = String.raw`\d{1,3}(?:\s*(?:,|&|\+|and|,\s*and)\s*#?\d{1,3})*`;
 const EXPLICIT_PARTS = new RegExp(String.raw`(?:\b(?:parts?|numbers?|nos?\.?|picks?|items?)\s*#?|#)(${NUM_LIST})\b(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent))`, "gi");
 // "put a 6mm hole in 1 and 2"
-const HOLE_IN_PARTS = new RegExp(String.raw`\bholes?\s+(?:in|into|on|through)\s+(${NUM_LIST})(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent|x\b|times))(?!\d)`, "i");
+const HOLE_IN_PARTS = new RegExp(String.raw`\b(?:holes?|blocks?|cubes?|plates?|cylinders?|posts?|pegs?|pins?|rods?|balls?|spheres?)\s+(?:in|into|on|onto|to|through)\s+(${NUM_LIST})(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent|x\b|times))(?!\d)`, "i");
+// "round the edges of 1 and 2"
+const ROUND_IN_PARTS = new RegExp(String.raw`\b(?:edges?|corners?)\s+(?:of|on)\s+(${NUM_LIST})(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent|x\b|times))(?!\d)`, "i");
 const BARE_PARTS = new RegExp(String.raw`\b(?:delete|remove|erase|make|set|scale|resize|change|grow|shrink|stretch|widen|lengthen)\s+(${NUM_LIST})(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent|x\b|times))(?!\d)`, "i");
 const ALL_PARTS = new RegExp(String.raw`\b(?:all\s+of\s+(?:them|these|those)|all\s+(?:of\s+)?the\s+(?:selected|picked|highlighted|chosen)\s+${PART_WORDS}|(?:these|those)(?:\s+${PART_WORDS})?|(?:the\s+)?(?:selected|picked|highlighted|chosen)\s+${PART_WORDS}|them|both(?:\s+of\s+them)?|each(?:\s+one)?)\b`, "i");
 
@@ -449,7 +451,7 @@ export function readPickWording(message: string, count: number): PickWording | n
     numbers = numbersOf(explicit[0][1]);
     text = message.replace(explicit[0][0], it);
   } else {
-    const bare = message.match(BARE_PARTS) ?? message.match(HOLE_IN_PARTS);
+    const bare = message.match(BARE_PARTS) ?? message.match(HOLE_IN_PARTS) ?? message.match(ROUND_IN_PARTS);
     if (bare && numbersOf(bare[1]).every(n => n >= 1 && n <= Math.max(count, 9))) {   // single digits read as part numbers even past the count, so "make 7 ..." says there's no part 7
       numbers = numbersOf(bare[1]);
       text = message.replace(bare[0], bare[0].replace(bare[1], it));
@@ -487,7 +489,9 @@ export function pointsAtAPart(message: string): boolean {
 }
 
 // Edits that can be given to a picked part, by name. The rest work on the whole model only.
-const PART_EDITS = new Set(["scale-axis", "scale-factor", "scale-largest", "scale-diameter", "delete-part", "hole"]);
+const PART_EDITS = new Set(["scale-axis", "scale-factor", "scale-largest", "scale-diameter", "delete-part", "hole", "add", "round"]);
+// ...and these change the shape's faces, so each is its own operation given the picks, not a part edit.
+const TARGETED = new Set(["hole", "add", "round"]);
 export const PART_EDIT_NAMES: ReadonlySet<string> = PART_EDITS;
 export const looksLikeEdit = (message: string) => EDIT_WORDING.test(message) || /\b(?:delete|remove|erase|get\s+rid\s+of)\b/i.test(message);
 
@@ -501,8 +505,8 @@ export function opsForSelection(ops: ToolOp[], sel: ModelSelection, numbers: num
   // The tool gets the picks as text: "part:<id>:<badge number>,piece:<id>:<badge number>".
   const targets = chosen.map(c => `${c.item.scope}:${c.item.id}:${c.n}`).join(",");
   // A hole changes the shape's faces, so it is its own operation (given the picks) rather than a part edit.
-  return { ops: ops.map(o => o.name === "hole"
-    ? { name: "hole", params: { targets, ...o.params }, say: o.say }
+  return { ops: ops.map(o => TARGETED.has(o.name)
+    ? { name: o.name, params: { targets, ...o.params }, say: o.say }
     : { name: "part-op", params: { targets, inner: o.name, ...o.params }, say: o.say }) };
 }
 
@@ -593,6 +597,8 @@ const HOLE_VERBS = String.raw`(?:drill|bore|punch|poke|put|make|cut|add|place|cr
 // One round hole in the middle: of the model, or of a picked flat face, round section or piece.
 // Returns null when the message isn't asking for a new hole.
 function parseHole(c: string, copy: boolean | null): ModelCommand | null {
+  // Heard as "hold" by the microphone: "add a hold in the middle".
+  c = c.replace(/\bholds?\b(?=(?:\s+\S+){0,4}?\s+(?:in|through)\s+(?:the\s+)?(?:middle|cent(?:er|re))\b)/g, m => m.replace("hold", "hole"));
   if (!/\b(?:holes?|bores?|drill(?:ed|ing)?)\b/.test(c)) return null;
   if (/\b(?:fill|repair|close|patch|fix|heal|plug|seal)\b|\bhole\s*punch/.test(c)) return null;
   const wantsNew =
@@ -641,6 +647,125 @@ export function answerToHoleSize(text: string, original: string): string | null 
   if (!m) return null;
   const mm = toMm(parseFloat(m[1]), m[2]);
   return `${original.replace(/[.!?]+$/, "")}, ${Math.round(mm * 100) / 100}mm wide`;
+}
+
+// ---------- adding a shape, and rounding the edges ----------
+
+export const ADD_QUESTION = /^What size should the (?:block|cylinder|ball) be\?/;
+export const ROUND_QUESTION = /^How much should the edges be rounded\?/;
+const ROUND_ASK = 'How much should the edges be rounded? Say a size, like "2mm" (the radius of the curve). I haven\'t changed anything yet.';
+
+type Shape = "box" | "cylinder" | "sphere";
+const SHAPE_WORDS: [RegExp, Shape][] = [
+  [/\b(?:cubes?|boxe?s?|blocks?|cuboids?|plates?|slabs?|sheets?|pads?|bricks?)\b/, "box"],
+  [/\b(?:cylinders?|posts?|pegs?|pins?|rods?|poles?|boss(?:es)?|discs?|disks?|pillars?|columns?|studs?|standoffs?|dowels?)\b/, "cylinder"],
+  [/\b(?:spheres?|balls?)\b/, "sphere"],
+];
+const PLACE_SIDES: Record<string, [string, string]> = { top: ["z", "max"], above: ["z", "max"], bottom: ["z", "min"], underneath: ["z", "min"], below: ["z", "min"], underside: ["z", "min"], under: ["z", "min"], front: ["y", "min"], back: ["y", "max"], rear: ["y", "max"], left: ["x", "min"], right: ["x", "max"], side: ["x", "max"] };
+const SHAPE_ASK: Record<Shape, string> = {
+  box: 'What size should the block be? Say how big it is across the face and how far it sticks out, like "30 x 30 x 5mm". I haven\'t changed anything yet.',
+  cylinder: 'What size should the cylinder be? Say its width and height, like "10mm wide, 20mm tall". I haven\'t changed anything yet.',
+  sphere: 'What size should the ball be? Say how wide it is, like "12mm". I haven\'t changed anything yet.',
+};
+const r2 = (v: number) => Math.round(v * 100) / 100;
+
+// "add a 20mm cylinder on top", "stick a 30 x 30 x 5mm plate on the bottom", "put a 12mm ball on the right side".
+// A block, a cylinder or a ball joined on at the middle of a side, or of a picked face, section or piece.
+function parseAdd(c: string, copy: boolean | null): ModelCommand | null {
+  if (!/\b(?:add|attach|stick|put|place|glue|mount|build|bolt|tack|fix)\b/.test(c)) return null;
+  if (/\b(?:holes?|bores?)\b/.test(c)) return null;
+  const shape = SHAPE_WORDS.find(([re]) => re.test(c))?.[1];
+  if (!shape) return null;
+  const side = c.match(/\b(?:on|at|onto|to|along|against|under|in)\s+(?:the\s+)?(top|bottom|underneath|underside|below|above|left|right|front|back|rear|side)\b/) ?? c.match(/\b(top|bottom|underneath|underside)\b/);
+  const aimed = side || new RegExp(String.raw`\b(?:on|onto|to|against)\s+${REF}\b`).test(c);
+  if (!aimed) return null;
+  const say = (text: string): ModelCommand => ({ kind: "ask", ops: [], copy: null, unclear: [], question: text });
+
+  const U = String.raw`(?:\s*${UNIT})?`;
+  const X = String.raw`\s*(?:x|×|by|\*)\s*`;
+  const dm = c.match(new RegExp(String.raw`${NUM}${U}${X}${NUM}${U}(?:${X}${NUM}${U})?`));
+  let xs: number[] = [];
+  if (dm) {
+    const common = dm[6] ?? dm[4] ?? dm[2];
+    xs = [unitMm(dm[1], dm[2], common), unitMm(dm[3], dm[4], common), unitMm(dm[5], dm[6], common)].filter((v): v is number => v !== undefined);
+  }
+  const named = (words: string): number | undefined => {
+    const m = c.match(new RegExp(String.raw`${NUM}${U}\s*(?:${words})\b|\b(?:${words})\s+(?:of\s+|is\s+)?${NUM}${U}`));
+    return m ? (m[1] !== undefined ? toMm(parseFloat(m[1]), m[2]) : toMm(parseFloat(m[3]), m[4])) : undefined;
+  };
+  const wide = named("wide|across|in\\s+diameter|diameter|dia|width");
+  const tall = named(shape === "cylinder" ? "tall|high|long|height|length" : "tall|high|thick|thickness|height");
+  const deep = named("deep|depth|long|length");
+  const radius = (() => { const m = c.match(new RegExp(String.raw`\bradius\s+(?:of\s+)?${NUM}${U}`)); return m ? 2 * toMm(parseFloat(m[1]), m[2]) : undefined; })();
+  const word = SHAPE_WORDS.find(([, s]) => s === shape)![0].source.replace(/^\\b\(\?:/, "(?:").replace(/\)\\b$/, ")");
+  const leadM = c.match(new RegExp(String.raw`${NUM}\s*${UNIT}?\s+(?:[\w-]+\s+){0,2}?${word}\b`)) ?? c.match(new RegExp(String.raw`,\s*${NUM}\s*${UNIT}?\s*(?:wide|across|diameter)?\s*$`));
+  const lead = leadM && !dm ? toMm(parseFloat(leadM[1]), leadM[2]) : undefined;
+
+  const params: Record<string, string | number> = { shape };
+  let how: string;
+  if (shape === "box") {
+    let a: number | undefined, b: number | undefined, h: number | undefined;
+    if (xs.length === 3) [a, b, h] = xs;
+    else if (xs.length === 2) { [a, b] = xs; h = tall; }
+    else if (wide !== undefined && deep !== undefined) { a = wide; b = deep; h = tall; }
+    else if (lead !== undefined && /\b(?:cubes?|boxe?s?|blocks?|bricks?)\b/.test(c) && !/\b(?:plates?|slabs?|sheets?|pads?)\b/.test(c)) { a = b = h = lead; }
+    if (a === undefined || b === undefined || h === undefined) return say(SHAPE_ASK.box);
+    Object.assign(params, { a: r2(a), b: r2(b), c: r2(h) });
+    how = `${r2(a)} x ${r2(b)} x ${r2(h)} mm block`;
+  } else if (shape === "cylinder") {
+    const d = wide ?? radius ?? (xs.length >= 2 ? xs[0] : lead);
+    const h = tall ?? (xs.length >= 2 ? xs[1] : undefined) ?? d;     // no height said: as tall as it is wide
+    if (d === undefined || h === undefined) return say(SHAPE_ASK.cylinder);
+    Object.assign(params, { d: r2(d), h: r2(h) });
+    how = `${r2(d)} mm wide, ${r2(h)} mm tall cylinder`;
+  } else {
+    const d = wide ?? radius ?? lead ?? (xs.length ? xs[0] : undefined);
+    if (d === undefined) return say(SHAPE_ASK.sphere);
+    params.d = r2(d);
+    how = `${r2(d)} mm ball`;
+  }
+  if (side) { [params.axis, params.side] = PLACE_SIDES[side[1]]; }
+  return { kind: "edit", ops: [{ name: "add", params, say: `added a ${how}` }], copy, unclear: [] };
+}
+
+function unitMm(value: string | undefined, unit: string | undefined, fallbackUnit: string | undefined): number | undefined {
+  return value === undefined ? undefined : toMm(parseFloat(value), unit ?? fallbackUnit);
+}
+
+// "round the edges by 2mm", "fillet it 3mm", "put a 2mm radius on the corners", "make the edges rounded".
+// The outside edges and corners of the whole model, or of each picked piece.
+function parseRound(c: string, copy: boolean | null): ModelCommand | null {
+  const wants =
+    /\b(?:round(?:ed)?(?:\s+(?:off|out|over|up))?|fillet(?:s|ed)?|smooth(?:en|ed)?|soften(?:ed)?|curve|curved|radius)\b[^.]*\b(?:edges?|corners?)\b/.test(c) ||
+    /\b(?:edges?|corners?)\b[^.]*\b(?:rounded|round|smooth|smoother|curved|softer|fillet\w*)\b/.test(c) ||
+    new RegExp(String.raw`\bround\s+${REF}\s+off\b|\bfillet\s+${REF}\b|\bput\s+(?:a\s+)?(?:${NUM}\s*${UNIT}?\s*)?fillets?\b`).test(c);
+  if (!wants) return null;
+  if (/\b(?:holes?|bores?|chamfer|bevel)\b/.test(c)) return null;
+  const m = c.match(new RegExp(String.raw`\bradius\s+(?:of\s+)?${NUM}\s*${UNIT}?`))
+    ?? c.match(new RegExp(String.raw`${NUM}\s*${UNIT}?\s*(?:radius|fillets?|round(?:ing)?|curves?)\b`))
+    ?? c.match(new RegExp(String.raw`\b(?:by|of|with|to|at|about)\s+(?:a\s+)?${NUM}\s*${UNIT}?`))
+    ?? c.match(new RegExp(String.raw`${NUM}\s*${UNIT}`));
+  const mm = m ? toMm(parseFloat(m[1]), m[2]) : undefined;
+  if (mm === undefined || !(mm > 0)) return { kind: "ask", ops: [], copy: null, unclear: [], question: ROUND_ASK };
+  return { kind: "edit", ops: [{ name: "round", params: { mm: r2(mm) }, say: `rounded the edges by ${r2(mm)} mm` }], copy, unclear: [] };
+}
+
+const WORDS_IN_SIZE = /\b(?:ok(?:ay)?|make it|about|around|maybe|say|let's say|lets say|just|like|mm|cm|millimet\w*|centimet\w*|m|in|inch(?:es)?|wide|tall|high|long|deep|across|diameter|thick|thickness|width|height|by|and|radius|please)\b/g;
+function bareSize(text: string): string | null {
+  const t = text.trim().toLowerCase().replace(/[.!]+$/, "");
+  const rest = t.replace(/(\d)\s*(?:millimet\w*|centimet\w*|mm|cm|m|in(?:ch(?:es)?)?)\b/g, "$1 ").replace(WORDS_IN_SIZE, " ");   // "5mm" has no word break between 5 and mm
+  return /\d/.test(rest) && /^[\d\s.,x×*]+$/.test(rest) ? t : null;
+}
+// Answers to "What size should the block be?" and "How much should the edges be rounded?": a bare size joined
+// onto the original request, so it keeps what that said about where.
+export function answerToAddSize(text: string, original: string): string | null {
+  const t = bareSize(text);
+  return t ? `${original.replace(/[.!?]+$/, "")}, ${t}` : null;
+}
+export function answerToRoundSize(text: string, original: string): string | null {
+  const t = bareSize(text);
+  const m = t?.match(new RegExp(String.raw`^[^\d]*${NUM}\s*${UNIT}?\s*$`));
+  return m ? `${original.replace(/[.!?]+$/, "")}, ${r2(toMm(parseFloat(m[1]), m[2]))}mm radius` : null;
 }
 
 // Things people ask of a model that these tools can't do: reshaping it into
@@ -715,6 +840,10 @@ export function parseModelCommand(message: string): ModelCommand | null {
 
   const hole = parseHole(cleaned, copy);
   if (hole) return hole;
+  const added = parseAdd(cleaned, copy);
+  if (added) return added;
+  const rounded = parseRound(cleaned, copy);
+  if (rounded) return rounded;
 
   const ops: ToolOp[] = [];
   const unclear: string[] = [];

@@ -510,9 +510,12 @@ def hole_specs(mesh, p):
             tri = mesh.triangles_center[idx]
             area = mesh.area_faces[idx]
             c = (tri * area[:, None]).sum(axis=0) / max(float(area.sum()), 1e-9)
-            n_vec = _unit(part["normal"])
-            inward = n_vec if float(((V.min(axis=0) + V.max(axis=0)) / 2.0 - c) @ n_vec) > 0 else -n_vec
-            out.append(_hole_spec(V, c, inward, f"the middle of {label}"))
+            # Into the material is against the face's own outward normal. (Not "towards the middle of the piece":
+            # the inside face of a wall in a tray points that way, and the hole would miss the wall entirely.)
+            n_vec = _unit((mesh.face_normals[idx] * area[:, None]).sum(axis=0))
+            if mesh.volume < 0:                              # a mesh wound inside out has every normal reversed
+                n_vec = -n_vec
+            out.append(_hole_spec(V, c, -n_vec, f"the middle of {label}"))
         elif kind == "round" and not part.get("hole"):
             ax = _unit(part["axis"])
             if ax[2] < -1e-6 or (abs(ax[2]) <= 1e-6 and ax[0] < 0):
@@ -523,6 +526,32 @@ def hole_specs(mesh, p):
         else:
             raise PartError(f"{label.capitalize() if name else 'That'} isn't a flat face or a round section, so I can't tell where its middle is. "
                             "Pick a flat face, a round section, or a whole piece.")
+    return out
+
+
+def piece_targets(mesh, p):
+    """For edits that work on whole pieces (rounding edges): None for the whole model, else
+    [(label, face indices)] for each picked piece (or part that is a piece on its own)."""
+    targets = parse_targets(p.get("targets"))
+    if not targets:
+        return None
+    found = find_parts(mesh)
+    out, seen = [], set()
+    many = len(targets) > 1
+    for t in targets:
+        n = t.get("n")
+        name = f"part {n}" if many and n else None
+        try:
+            scope, ident, idx, what, kind = _resolve(found, t["scope"], int(t["part"]))
+        except PartError as e:
+            raise PartError(f"Part {n}: {e}" if name else str(e))
+        if scope != "piece":
+            raise PartError(f"{name.capitalize() if name else 'That'} is only part of a piece. Shift+click it to pick the whole piece, "
+                            "or double-click to pick the whole model.")
+        if ident in seen or len(idx) == 0:
+            continue
+        seen.add(ident)
+        out.append((name or "that piece", idx))
     return out
 
 
