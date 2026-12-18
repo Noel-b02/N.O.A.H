@@ -443,6 +443,23 @@ export function readPickWording(message: string, count: number): PickWording | n
   const deleting = /^\s*(?:(?:ok(?:ay)?|now|please|can you|could you|just)\s+)*(?:delete|remove|erase|get\s+rid\s+of)\b/i.test(message);
   const it = deleting ? "this" : "it";
 
+  // Wording that names parts in a relation to each other has its own order: "the gap between 1 and 2" (1 stays,
+  // 2 moves); "make 2 and 3 the same diameter as 1" (1 is the model, 2 and 3 change).
+  let relation: { text: string; numbers: number[] | null } | null = null;
+  const between = message.match(BETWEEN_PARTS);
+  const same = message.match(SAME_AS) ?? message.match(MATCHES);
+  if (between) relation = { text: message.replace(between[0], "gap between them"), numbers: [parseInt(between[1], 10), parseInt(between[2], 10)] };
+  else if (same) relation = { text: "match diameters", numbers: [parseInt(same[2], 10), ...numbersOf(same[1])] };
+  else if (SAME_ALL.test(message)) relation = { text: "match diameters", numbers: null };
+  if (relation) {
+    const bad = (relation.numbers ?? []).find(n => n < 1 || n > count);
+    if (bad !== undefined) {
+      return { problem: count === 0 ? "Nothing is picked yet. Hover over the model and click a part, then Ctrl+click to add more (they get numbers 1, 2, 3)."
+        : `There's no part ${bad} picked: you have ${count === 1 ? "1 picked (part 1)" : `${count} picked (parts 1 to ${count})`}.` };
+    }
+    return { text: relation.text, numbers: relation.numbers ? [...new Set(relation.numbers)] : null };
+  }
+
   const explicit = [...message.matchAll(EXPLICIT_PARTS)];
   if (explicit.length > 1) return { problem: "Say one change at a time when they are different parts, for example \"make 1 20mm across\", then \"make 2 10mm across\"." };
   let numbers: number[] | null = null;
@@ -489,9 +506,9 @@ export function pointsAtAPart(message: string): boolean {
 }
 
 // Edits that can be given to a picked part, by name. The rest work on the whole model only.
-const PART_EDITS = new Set(["scale-axis", "scale-factor", "scale-largest", "scale-diameter", "delete-part", "hole", "add", "round"]);
+const PART_EDITS = new Set(["scale-axis", "scale-factor", "scale-largest", "scale-diameter", "delete-part", "hole", "add", "round", "match-diameter", "gap"]);
 // ...and these change the shape's faces, so each is its own operation given the picks, not a part edit.
-const TARGETED = new Set(["hole", "add", "round"]);
+const TARGETED = new Set(["hole", "add", "round", "match-diameter", "gap"]);
 export const PART_EDIT_NAMES: ReadonlySet<string> = PART_EDITS;
 export const looksLikeEdit = (message: string) => EDIT_WORDING.test(message) || /\b(?:delete|remove|erase|get\s+rid\s+of)\b/i.test(message);
 
@@ -647,6 +664,36 @@ export function answerToHoleSize(text: string, original: string): string | null 
   if (!m) return null;
   const mm = toMm(parseFloat(m[1]), m[2]);
   return `${original.replace(/[.!?]+$/, "")}, ${Math.round(mm * 100) / 100}mm wide`;
+}
+
+// ---------- relating picked parts to each other ----------
+
+const NOT_A_SIZE = String.raw`(?!\s*(?:mm|cm|m\b|in\b|inch|inches|%|percent|x\b|times))`;
+// "the gap between 1 and 2", "the distance between part 1 and part 2"
+const BETWEEN_PARTS = new RegExp(String.raw`\b(?:gap|distance|space|spacing|separation|clearance)\s+(?:between|from)\s+(?:parts?\s+|numbers?\s+|#)?(\d{1,3})\s*(?:and|&|to|,)\s*(?:parts?\s+|numbers?\s+|#)?(\d{1,3})\b${NOT_A_SIZE}`, "i");
+// "make 1 the same diameter as 2", "make 2 and 3 the same size as 1", "make 1 match 2"
+const SAME_AS = new RegExp(String.raw`\b(?:make|set|get)\s+(${NUM_LIST})\s+(?:the\s+)?(?:same|equal)(?:\s+(?:diameter|size|width))?\s+(?:as|to)\s+(?:part\s+|number\s+|#)?(\d{1,3})\b`, "i");
+const MATCHES = new RegExp(String.raw`\b(?:make|set)\s+(${NUM_LIST})\s+match\s+(?:part\s+|number\s+|#)?(\d{1,3})\b`, "i");
+// "make them all the same diameter": the first one picked is the model
+const SAME_ALL = /\b(?:make|set)\s+(?:them|these|those|both(?:\s+of\s+them)?|all\s+of\s+them)(?:\s+all)?\s+(?:the\s+)?(?:same|equal)(?:\s+(?:diameter|size|width))?\b(?!\s+as)/i;
+
+const GAP_ASK = 'What should the gap be? Say a size, like "make the gap between 1 and 2 20mm" (the second one moves), or "make it 5mm bigger". I haven\'t changed anything yet.';
+
+function parseRelation(c: string, copy: boolean | null): ModelCommand | null {
+  if (/^(?:ok(?:ay)?\s+)?match diameters?$/.test(c)) {
+    return { kind: "edit", ops: [{ name: "match-diameter", params: {}, say: "matched the diameters" }], copy, unclear: [] };
+  }
+  const gapWord = /\b(?:gap|distance|space|spacing|separation|clearance)\s+between\s+(?:it|them|these|those|both)\b/.test(c);
+  const apart = new RegExp(String.raw`\b(?:it|them|these|those|both)\s+${NUM}\s*${UNIT}?\s+apart\b`).test(c);
+  if (!gapWord && !apart) return null;
+  const grow = c.match(new RegExp(String.raw`${NUM}\s*${UNIT}?\s*(?:bigger|wider|larger|more|longer|greater|further|extra)\b`));
+  const shrink = c.match(new RegExp(String.raw`${NUM}\s*${UNIT}?\s*(?:smaller|less|narrower|tighter|shorter|closer)\b`));
+  const plain = c.match(new RegExp(String.raw`${NUM}\s*${UNIT}?`));
+  const pick = grow ?? shrink ?? plain;
+  if (!pick) return { kind: "ask", ops: [], copy: null, unclear: [], question: GAP_ASK };
+  const mm = toMm(parseFloat(pick[1]), pick[2]);
+  const params = grow ? { mode: "add", value: r2(mm) } : shrink ? { mode: "add", value: -r2(mm) } : { mode: "set", value: r2(mm) };
+  return { kind: "edit", ops: [{ name: "gap", params, say: `changed the gap by ${params.value} mm` }], copy, unclear: [] };
 }
 
 // ---------- adding a shape, and rounding the edges ----------
@@ -838,6 +885,8 @@ export function parseModelCommand(message: string): ModelCommand | null {
     return { kind: "edit", ops: [{ name: "delete-part", params: {}, say: "removed it" }], copy, unclear: [] };
   }
 
+  const related = parseRelation(cleaned, copy);
+  if (related) return related;
   const hole = parseHole(cleaned, copy);
   if (hole) return hole;
   const added = parseAdd(cleaned, copy);

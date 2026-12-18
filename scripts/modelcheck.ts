@@ -111,6 +111,13 @@ expect("add a hole in the middle", "ask");
 expect("put holes in each corner", "ask");
 expect("drill 4 holes in it", "ask");
 expect("put a 5mm hole near the edge", "ask");
+// Relating parts to each other (the pick wording turns these into "gap between them" / "match diameters")
+expect("make the gap between them 20mm", "gap:mode=set,value=20");
+expect("make the gap between them 5mm bigger", "gap:mode=add,value=5");
+expect("make the distance between it 2cm smaller", "gap:mode=add,value=-20");
+expect("make them 15mm apart", "gap:mode=set,value=15");
+expect("make the gap between them", "ask");
+expect("match diameters", "match-diameter:");
 // Adding a shape
 expect("add a 20mm cylinder on top", "add:shape=cylinder,d=20,h=20,axis=z,side=max");
 expect("add a 10mm wide, 25mm tall cylinder on top", "add:shape=cylinder,d=10,h=25,axis=z,side=max");
@@ -308,6 +315,16 @@ for (const [a, b] of [["Benchy", "Benchy (edited)"], ["Benchy (edited)", "Benchy
   eq("multi: a number above the count is a size, not a pick", wording("make 20 taller"), null);
   eq("multi: block on 1", wording("add a 10mm cylinder on top of 2"), null);
   eq("multi: round the edges of 1 and 2", wording("round the edges of 1 and 2 by 2mm"), ["round the edges of it by 2mm", [1, 2]]);
+  eq("relate: gap between 1 and 2", wording("make the gap between 1 and 2 20mm"), ["make the gap between them 20mm", [1, 2]]);
+  eq("relate: gap, 'part' words", wording("make the distance between part 2 and part 3 15mm"), ["make the gap between them 15mm", [2, 3]]);
+  eq("relate: gap, order kept", wording("set the gap between 3 and 1 to 8mm"), ["set the gap between them to 8mm", [3, 1]]);
+  eq("relate: gap, no part picked", wording("make the gap between 1 and 2 20mm", 0), "problem");
+  eq("relate: gap, part not picked", wording("make the gap between 1 and 5 20mm"), "problem");
+  eq("relate: same diameter as", wording("make 1 the same diameter as 2"), ["match diameters", [2, 1]]);
+  eq("relate: several the same as one", wording("make 2 and 3 the same size as 1"), ["match diameters", [1, 2, 3]]);
+  eq("relate: match", wording("make 3 match 1"), ["match diameters", [1, 3]]);
+  eq("relate: them all the same", wording("make them all the same diameter"), ["match diameters", null]);
+  eq("relate: apart", wording("make 1 and 2 20mm apart"), ["make it 20mm apart", [1, 2]]);
   eq("multi: hole in 1 and 2", wording("put a 6mm hole in 1 and 2"), ["put a 6mm hole in it", [1, 2]]);
   eq("multi: hole in 2", JSON.stringify(readPickWording("drill a hole in 2", 3)), JSON.stringify({ text: "drill a hole in it", numbers: [2] }));
   eq("multi: a single digit past the count is a missing part", wording("make 7 taller"), "problem");

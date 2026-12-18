@@ -634,6 +634,11 @@ def apply_op(mesh, name, p):
             note = mesh_parts.apply_part_op(mesh, p, PART_OPS)
         except mesh_parts.PartError as e:
             raise ToolError(str(e))
+    elif name in ("match-diameter", "gap"):
+        try:
+            note = mesh_parts.apply_relation(mesh, {"kind": name, **p})
+        except mesh_parts.PartError as e:
+            raise ToolError(str(e))
     elif name == "scale-axis":
         note = op_scale_axis(mesh, p)
     elif name == "scale-factor":
