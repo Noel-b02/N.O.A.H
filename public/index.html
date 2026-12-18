@@ -771,6 +771,74 @@
         paint();
       });
       modelViewerEl.addEventListener('dblclick', () => { if (picked) { picked = null; paint(); } });
+
+      // Moving around a model you opened. The viewer pans with right-drag or Shift+drag; holding the mouse
+      // wheel down does it too (passed on as a right-drag), and the wheel zooms toward what the mouse is over,
+      // so a small piece on a big plate can be zoomed right in on.
+      modelViewerEl.addEventListener('mousedown', e => { if (editable && e.button === 1) e.preventDefault(); }, true);   // no auto-scroll circle
+      // Holding the wheel down and dragging pans (the model follows the mouse).
+      let panning = null;
+      modelViewerEl.addEventListener('pointerdown', e => {
+        if (!editable || e.button !== 1) return;
+        e.stopImmediatePropagation();                         // the viewer's own controls don't see it
+        e.preventDefault();
+        const t = modelViewerEl.getCameraTarget();
+        panning = { id: e.pointerId, x: e.clientX, y: e.clientY, tx: t.x, ty: t.y, tz: t.z };
+        anchor = null;
+        modelViewerEl.style.cursor = 'move';
+      }, true);
+      window.addEventListener('pointermove', e => {
+        if (!panning || e.pointerId !== panning.id) return;
+        if (!(e.buttons & 4)) { panning = null; modelViewerEl.style.cursor = ''; return; }
+        const v = view(), p = panning;
+        const dx = -((e.clientX - p.x) / v.rect.width) * 2 * v.halfW, dy = ((e.clientY - p.y) / v.rect.height) * 2 * v.halfH;
+        p.x = e.clientX; p.y = e.clientY;
+        p.tx += v.right[0] * dx + v.up[0] * dy; p.ty += v.right[1] * dx + v.up[1] * dy; p.tz += v.right[2] * dx + v.up[2] * dy;
+        modelViewerEl.cameraTarget = `${p.tx}m ${p.ty}m ${p.tz}m`;
+      });
+      const stopPanning = e => { if (panning && e.pointerId === panning.id) { panning = null; modelViewerEl.style.cursor = ''; } };
+      window.addEventListener('pointerup', stopPanning);
+      window.addEventListener('pointercancel', stopPanning);
+      // Zooming in keeps the spot under the mouse under the mouse: when a zoom starts, remember the point of the
+      // model the mouse is over (on the plane the camera is aimed at, so no hit is needed), then on every camera
+      // update slide the view so that point is still under the mouse. The viewer changes distance and field of
+      // view together as it zooms, so this is done by looking at where it is now rather than predicting it.
+      let anchor = null;
+      const view = () => {
+        const rect = modelViewerEl.getBoundingClientRect(), o = modelViewerEl.getCameraOrbit();
+        const sinP = Math.sin(o.phi), fwd = [-sinP * Math.sin(o.theta), -Math.cos(o.phi), -sinP * Math.cos(o.theta)];   // camera -> target
+        let right = [-fwd[2], 0, fwd[0]];                                                                           // fwd x world-up
+        const rl = Math.hypot(right[0], right[2]) || 1; right = [right[0] / rl, 0, right[2] / rl];
+        const up = [right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2], right[0] * fwd[1] - right[1] * fwd[0]];
+        const halfH = o.radius * Math.tan((modelViewerEl.getFieldOfView() * Math.PI) / 360);
+        return { rect, right, up, halfH, halfW: halfH * (rect.width / rect.height) };
+      };
+      const ndcOf = (v, x, y) => [((x - v.rect.left) / v.rect.width) * 2 - 1, 1 - ((y - v.rect.top) / v.rect.height) * 2];
+      const placeAnchor = () => {   // target such that the anchor sits under the mouse
+        const v = view(), a = anchor;
+        const dx = a.nx * v.halfW, dy = a.ny * v.halfH;
+        const x = a.px - (v.right[0] * dx + v.up[0] * dy), y = a.py - (v.right[1] * dx + v.up[1] * dy), z = a.pz - (v.right[2] * dx + v.up[2] * dy);
+        modelViewerEl.cameraTarget = `${x}m ${y}m ${z}m`;
+      };
+      modelViewerEl.addEventListener('wheel', e => {
+        if (!editable || e.deltaY >= 0) return;               // zooming out just backs away
+        const now = performance.now();
+        if (!anchor || now - anchor.at > 600 || Math.hypot(e.clientX - anchor.cx, e.clientY - anchor.cy) > 4) {
+          const v = view(), t = modelViewerEl.getCameraTarget(), [nx, ny] = ndcOf(v, e.clientX, e.clientY);
+          const dx = nx * v.halfW, dy = ny * v.halfH;
+          anchor = { nx, ny, cx: e.clientX, cy: e.clientY,
+            px: t.x + v.right[0] * dx + v.up[0] * dy, py: t.y + v.right[1] * dx + v.up[1] * dy, pz: t.z + v.right[2] * dx + v.up[2] * dy };
+        }
+        anchor.at = now;
+      }, true);
+      modelViewerEl.addEventListener('camera-change', () => {
+        if (!anchor || !editable) return;
+        const now = performance.now(), v = view(), size = v.halfH;
+        if (anchor.size === undefined || Math.abs(size - anchor.size) > anchor.size * 0.0005) anchor.movedAt = now;   // still zooming
+        anchor.size = size;
+        if (now - anchor.at > 600 && now - (anchor.movedAt || 0) > 400) { anchor = null; return; }                    // zoom has settled
+        placeAnchor();
+      });
       document.addEventListener('keydown', e => {
         if (e.key === 'Escape' && picked && !modelViewerPanel.classList.contains('hidden')) { picked = null; paint(); }
       });
@@ -782,6 +850,8 @@
           if (on) modelViewerEl.removeAttribute('auto-rotate'); else modelViewerEl.setAttribute('auto-rotate', '');
           // The viewer's own double-tap re-centres and zooms to the spot you tapped; double-click here means "pick it all".
           modelViewerEl.toggleAttribute('disable-tap', on);
+          // Allow zooming in close enough to look at a small piece (the default stops well short on a big model).
+          modelViewerEl.minCameraOrbit = on ? 'auto auto 0.012m' : 'auto auto auto';
           if (on) prepare(); else { hover = null; picked = null; if (list) paint(); labelEl.classList.add('hidden'); }
         },
         // What goes along with a chat message: the part picked, or nothing (= the whole model).
