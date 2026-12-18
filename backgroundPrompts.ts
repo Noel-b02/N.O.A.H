@@ -272,3 +272,45 @@ ${previousReply ? `The assistant's last reply: ${JSON.stringify(previousReply)}\
 
 Reply with exactly one word: SMALL or BIG.`;
 }
+
+// ---------- Does a reply claim to be doing something? ----------
+
+export const CLAIM_LABELS = ["SEARCH", "MAKE", "SAVE", "CHANGE", "DO", "NONE"] as const;
+
+// The sentences of Noah's reply that might say he is doing something, and what the user had asked.
+// Noah's chat reply is only text, so whether the thing really happened is for the code to decide;
+// this only says what the sentences claim. One word back.
+export function claimPrompt(opts: { message: string; sentences: string[] }): string {
+  return `Noah is a voice assistant. These sentences are from Noah's reply to the user. Does Noah say HE is doing something, is about to do it, or has done it, as opposed to just talking?
+
+Pick ONE label:
+SEARCH - says he is searching, is about to search, or has searched the web or looked something up online
+MAKE - says he is making, generating, building or starting a picture, a 3D model or a mesh, or has made one
+SAVE - says he has saved, noted, stored or will remember a fact or note
+CHANGE - says he has changed, set, switched, updated, edited or written a setting, a file, a document or his own instructions
+DO - says he is running, sending, printing, opening, installing, testing or otherwise doing some other task, has done it, or is "working on it" or asks for a moment while he does
+NONE - anything else: facts, answers, explanations, opinions, saying what he can do, saying he can't or hasn't done something, offers and questions ("want me to...?"), steps for the USER to take, and things he will do only AFTER the user says or does something first ("tell me which and I'll start")
+
+Only Noah doing or having done it counts. Describing how something works, or what the user could do, is NONE.
+
+"On it, looking up the closing time now." -> SEARCH
+"Sure thing, I'm drawing that sketch for you." -> MAKE
+"Understood, I've written that down for next time." -> SAVE
+"Done, I've lowered the brightness." -> CHANGE
+"Give me a second while I send it over." -> DO
+"The search tool can find recent prices." -> NONE
+"I'm doing well, thanks." -> NONE
+"You can switch the camera off in the settings." -> NONE
+"Say the word and I'll look up the schedule." -> NONE
+
+User message: ${JSON.stringify(opts.message)}
+Sentences from Noah's reply:
+${opts.sentences.map(s => `- ${JSON.stringify(s)}`).join("\n")}
+
+Reply with exactly one label from the list above.`;
+}
+
+export function parseClaim(raw: string): typeof CLAIM_LABELS[number] | null {
+  const m = raw.toUpperCase().match(new RegExp(`\\b(${CLAIM_LABELS.join("|")})\\b`));
+  return m ? m[1] as typeof CLAIM_LABELS[number] : null;
+}
