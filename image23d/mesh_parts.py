@@ -555,6 +555,119 @@ def piece_targets(mesh, p):
     return out
 
 
+# ---------- relating one part to another ----------
+
+def _picked_parts(mesh, p, what):
+    """The picks, in the order given, as (badge label, part dict, face indices). Only single parts (a piece that
+    is one part counts as that part)."""
+    targets = parse_targets(p.get("targets"))
+    if not targets:
+        raise PartError(f"Pick the parts first: {what}.")
+    found = find_parts(mesh)
+    out, seen = [], set()
+    for t in targets:
+        n = t.get("n")
+        label = f"part {n}" if n else "that part"
+        try:
+            scope, ident, idx, _, kind = _resolve(found, t["scope"], int(t["part"]))
+        except PartError as e:
+            raise PartError(f"{label.capitalize()}: {e}")
+        if scope == "piece":
+            only = next((pc for pc in found.pieces if pc["id"] == ident), None)
+            if only is None or len(only["parts"]) != 1:
+                raise PartError(f"{label.capitalize()} is a whole piece, not a single part. Pick the section or wall itself.")
+            ident = only["parts"][0]
+            idx = found.faces_of_part(ident)
+        if ident in seen:
+            raise PartError(f"{label.capitalize()} is picked twice.")
+        seen.add(ident)
+        out.append((label, found.parts[ident], idx))
+    return out, found
+
+
+def _outward_frame(mesh, idx):
+    """A flat part's outward normal and its middle (area-weighted), from its real faces."""
+    area = mesh.area_faces[idx]
+    n = _unit((mesh.face_normals[idx] * area[:, None]).sum(axis=0))
+    if mesh.volume < 0:
+        n = -n
+    c = (mesh.triangles_center[idx] * area[:, None]).sum(axis=0) / max(float(area.sum()), 1e-9)
+    return n, c
+
+
+def apply_relation(mesh, p):
+    """Edits that relate picked parts to each other. kind=match-diameter: the first pick is the model, every
+    other pick gets its diameter. kind=gap: two facing flat walls; the second moves along its normal until the
+    gap between them is the size asked for (mode=set, or mode=add with a signed value)."""
+    kind = p["kind"]
+    if kind == "match-diameter":
+        picks, _ = _picked_parts(mesh, p, "the part to copy the diameter from, then the parts to change")
+        if len(picks) < 2:
+            raise PartError("Pick at least two round parts: the one to copy the diameter from first, then the ones to change.")
+        for label, part, _ in picks:
+            if part["kind"] != "round":
+                raise PartError(f"{label.capitalize()} isn't a round section or hole, so it has no diameter.")
+        ref_label, ref, _ = picks[0]
+        want = 2.0 * ref["radius"]
+        notes = []
+        for label, part, idx in picks[1:]:
+            have = 2.0 * part["radius"]
+            if abs(have - want) < 0.05:
+                notes.append(f"{label} was already {have:.1f} mm")
+                continue
+            _radial_scale(mesh, idx, part, want / have)
+            notes.append(f"{label}: set its diameter to {want:.1f} mm to match {ref_label} (was {have:.1f})")
+        return "; ".join(notes) + "; the surfaces beside them stretch to follow"
+
+    if kind == "gap":
+        picks, found = _picked_parts(mesh, p, "the two walls the gap is between")
+        if len(picks) != 2:
+            raise PartError("A gap needs exactly two picks: the two walls it is between.")
+        (la, pa, ia), (lb, pb, ib) = picks
+        for label, part, _ in picks:
+            if part["kind"] != "flat":
+                raise PartError(f"{label.capitalize()} isn't a flat wall, so I can't measure a gap to it.")
+        na, ca = _outward_frame(mesh, ia)
+        nb, cb = _outward_frame(mesh, ib)
+        dot = float(na @ nb)
+        if dot > 0.98:
+            raise PartError(f"{la.capitalize()} and {lb} face the same way, so there's no gap between them. Pick two walls that face each other (or away from each other).")
+        if dot > -0.98:
+            raise PartError(f"{la.capitalize()} and {lb} aren't parallel, so they don't have one gap. Pick two parallel walls.")
+        along = float((cb - ca) @ na)
+        if abs(along) < 1e-6:
+            raise PartError(f"{la.capitalize()} and {lb} are in the same plane, so there's no gap to change.")
+        u = na if along > 0 else -na                        # from the first wall towards the second
+        have = abs(along)
+        mode = p.get("mode", "set")
+        want = float(p["value"]) + (have if mode == "add" else 0.0)
+        if want < 0.1:
+            raise PartError(f"That would make the gap {want:.1f} mm, which is less than 0.1 mm.")
+        if want > 10000:
+            raise PartError("That gap is too big.")
+        delta = (want - have) * u
+        # Everything on the far side of the second wall moves with it (the wall itself, anything attached beyond it);
+        # the surfaces that join the two sides stretch. Only the wall's own piece moves.
+        pid = pb["piece"]
+        piece_faces = found.faces_of_piece(pid) if pid >= 0 else np.arange(len(mesh.faces))
+        verts = np.unique(mesh.faces[piece_faces].ravel())
+        plane = float(cb @ u)
+        beyond = verts[(mesh.vertices[verts] @ u) >= plane - 1e-3]
+        new = np.array(mesh.vertices, dtype=float)
+        new[beyond] += delta
+        # A move that pushes a face through the material behind it turns triangles inside out. Refuse that.
+        after = trimesh.Trimesh(vertices=new, faces=mesh.faces, process=False)
+        both = (mesh.area_faces > 1e-9) & (after.area_faces > 1e-9)
+        if both.any() and (np.einsum("ij,ij->i", mesh.face_normals[both], after.face_normals[both]) < -0.2).any():
+            raise PartError(f"Moving {lb} that far would push it through the solid behind it and turn the model inside out. "
+                            f"Pick the wall on the other side of that solid, or ask for a smaller change.")
+        mesh.vertices = new
+        way = "away from" if want > have else "towards"
+        return (f"moved {lb} {abs(want - have):.1f} mm {way} {la}, with everything beyond it: the gap between them is now {want:.1f} mm (was {have:.1f}); "
+                f"{la} stays put and the surfaces joining them stretch")
+    raise PartError(f"I don't know how to relate parts by '{kind}'.")
+
+
 def _radial_scale(mesh, idx, part, factor):
     axis = np.array(part["axis"], dtype=float)
     centre = np.array(part["centre"], dtype=float)
