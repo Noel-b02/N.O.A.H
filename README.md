@@ -4,36 +4,35 @@
 [![8GB Edition](https://img.shields.io/badge/8GB%20edition-available-lightgrey)](https://github.com/Noel-b02/N.O.A.H/releases/tag/noah-8gb-edition)
 [![Releases](https://img.shields.io/badge/releases-view-lightgrey)](https://github.com/Noel-b02/N.O.A.H/releases)
 
-**Edition: 16GB** — runs on a 16GB card, which unlocked novel-view
-synthesis, pose-guided seed generation (including attaching your own
-reference image to drive a specific dynamic pose), and full texture+paint
-for the image-to-3D pipeline (optional and not included, see
-`HUNYUAN3D_SETUP.md`; design in `IMAGE_GEN_ROADMAP.md`) — generated
-models are now genuinely colored/textured, not bare grey geometry. Worth
-knowing: texture quality is now good, but raw shape/geometry fidelity
-(fingers, faces) has a real, honest ceiling on this model generation —
-see `IMAGE_GEN_ROADMAP.md`'s "What this fixes vs. doesn't" for why.
+**Your own AI assistant, running entirely on your PC.** Chat with it, talk to it, ask it to search
+the web, make pictures, edit and print your 3D models, and drive Fusion 360, with no cloud service
+and no account. Nothing is sent to a third-party API by default.
 
-The 8GB-constrained state (shape-only mesh generation, no local
-novel-view model) is preserved at the `noah-8gb-edition` git tag —
-`git checkout noah-8gb-edition` for that edition. It's not a frozen
-snapshot: VRAM-independent fixes and features (chat-driven mesh editing —
-scale/mirror/simplify/fill-holes on a generated model — plus general bug
-fixes) get backported there too, since there's no reason to withhold
-those from an 8GB card. Only the genuinely 16GB-hungry generation stages
-above are excluded. The `8gb-edition` branch is where that backporting
-happens; the tag marks its latest released state.
+N.O.A.H. Is a local-first AI agent, not a chatbot wrapped around an
+API call. Language models run through [Ollama](https://ollama.com), web search through a local
+[SearXNG](https://github.com/searxng/searxng), and speech through Whisper (listening) and Kokoro
+(speaking). It remembers past conversations, can use a camera and Telegram if you let it, and can
+propose changes to its own source code for you to approve.
 
-**N.O.A.H.** (Noel's Operational AI Helper) is a local-first AI agent — not
-a chatbot wrapped around an API call. It combines conversational AI,
-persistent memory, web search, speech, pictures, CAD automation,
-optional image-to-3D generation, and 3D printing, plus supervised self-modification of its own
-source code, into one system that runs entirely on your own hardware:
-local LLM (via [Ollama](https://ollama.com)), local web search (via
-[SearXNG](https://github.com/searxng/searxng)), local speech-to-text and
-text-to-speech (Whisper + Kokoro), a CAD bridge into Autodesk Fusion 360,
-and a generate-to-print pipeline onto a Bambu Lab printer. Nothing is sent
-to a third-party API by default.
+## Get started
+
+On Windows, starting from nothing: download `Install-Noah.cmd` and `install-noah.ps1` into one
+folder and double-click `Install-Noah.cmd`. It checks what you have, asks before installing anything,
+and sets Noah up. The full steps, and the other way in, are under [Setup](#setup).
+
+## Which edition?
+
+| | **16GB edition** | **8GB edition** |
+| --- | --- | --- |
+| Graphics card | 16GB of VRAM | 8GB of VRAM |
+| Where | [`master` branch](https://github.com/Noel-b02/N.O.A.H) and its [release](https://github.com/Noel-b02/N.O.A.H/releases/tag/noah-16gb-edition) | [`8gb-edition` branch](https://github.com/Noel-b02/N.O.A.H/tree/8gb-edition) and its [release](https://github.com/Noel-b02/N.O.A.H/releases/tag/noah-8gb-edition) |
+| Chat, voice, search, pictures, 3D-model editing, printing, camera, Telegram | yes | yes |
+| Photo-to-3D, once you add it yourself | textured models, multiview, pose-guided | shape only |
+
+Both editions get the same fixes and features, except the generation stages that need the extra
+memory. Photo-to-3D itself isn't included in either: it uses Tencent's Hunyuan3D 2.0, whose licence
+doesn't apply in the UK, EU or South Korea, so it's optional and you add it yourself (see
+`HUNYUAN3D_SETUP.md`).
 
 ## What it does
 
