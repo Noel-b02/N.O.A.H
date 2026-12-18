@@ -8,7 +8,7 @@
 the web, make pictures, edit and print your 3D models, and drive Fusion 360, with no cloud service
 and no account. Nothing is sent to a third-party API by default.
 
-N.O.A.H. Is a local-first AI agent, not a chatbot wrapped around an
+N.O.A.H. (Noel's Operational AI Helper) is a local-first AI agent, not a chatbot wrapped around an
 API call. Language models run through [Ollama](https://ollama.com), web search through a local
 [SearXNG](https://github.com/searxng/searxng), and speech through Whisper (listening) and Kokoro
 (speaking). It remembers past conversations, can use a camera and Telegram if you let it, and can
