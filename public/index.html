@@ -17,6 +17,7 @@
   <script type="importmap">{"imports":{"three":"/vendor/three/build/three.module.min.js","three/addons/":"/vendor/three/examples/jsm/"}}</script>
   <script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@3.1.1/dist/model-viewer.min.js"></script>
   <script type="module" src="/orb.js"></script>
+  <script src="/echoguard.js"></script>
   <!-- Sci-Fi Google Fonts -->
   <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;600;900&family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
   
@@ -2845,11 +2846,20 @@
       } catch { /* no envelope: the orb falls back to its stand-in pulse */ }
     }
 
+    // Echo guard (see echoguard.js): what Noah has said out loud lately, and when his voice was last audible.
+    // If the microphone was open while he was talking, the speech-to-text can hear him instead of you.
+    let noahSpokenRecently = '';
+    let noahLastAudibleAt = 0;
+    function rememberSpoken(text) {
+      noahSpokenRecently = (noahSpokenRecently + ' ' + text).slice(-1500);
+    }
+
     function playAudioUrl(url) {
       return new Promise((resolve) => {
         if (currentAudio) currentAudio.pause();
         const audio = new Audio(url);
         currentAudio = audio;
+        for (const ev of ['playing', 'pause', 'ended']) audio.addEventListener(ev, () => { noahLastAudibleAt = Date.now(); });
         buildSpeechEnvelope(url, audio);
         audio.addEventListener('ended', () => { URL.revokeObjectURL(url); resolve(); });
         // Route to the speaker chosen in Settings before starting playback.
@@ -2868,6 +2878,7 @@
       if (!voiceOutputEnabled || !text) return;
 
       const myToken = ++speechQueueToken;
+      rememberSpoken(text);
       const sentences = splitIntoSentences(text);
       if (sentences.length === 0) return;
 
@@ -2961,6 +2972,7 @@
       return {
         push(text) {
           if (!text || finished) return;
+          rememberSpoken(text);
           buffer += text;
           // A sentence ends at . ! ? followed by whitespace, or a line break
           // (list items). Closing quotes/brackets and markdown bold/italics
@@ -3117,6 +3129,13 @@
 
         if (!text) {
           appendMessage('system', 'NO SPEECH DETECTED.');
+          return;
+        }
+
+        // Echo guard: if Noah's voice was playing while the mic was open and these words are just his own
+        // sentence coming back, don't answer himself. ("Stop" and short replies always get through.)
+        if (noahLastAudibleAt >= recordingStartedAt - 1500 && window.noahEcho && window.noahEcho.isEcho(text, noahSpokenRecently)) {
+          appendMessage('system', 'THAT WAS MY OWN VOICE COMING BACK THROUGH THE SPEAKERS — IGNORED. SAY IT AGAIN.');
           return;
         }
 
