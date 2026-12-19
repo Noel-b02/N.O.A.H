@@ -16,7 +16,7 @@ import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { runResearch, extractResearchTopic, RESEARCH_TRIGGER_PATTERN, readReport, reportPage, titleOf } from './research';
 import { SONG_TRIGGER_PATTERN, SONG_LISTEN_REPLY, SONG_TELEGRAM_REPLY, identifySong, shazamHelper, songServiceReady, songReply } from './songs';
-import { runPreflight, startupNotice, logText, appendLog, summaryLine, problemsOf, PreflightConfig } from './preflight';
+import { runPreflight, startupNotice, startupResults, logText, appendLog, summaryLine, problemsOf, PreflightConfig } from './preflight';
 import { agentModeNote, dropStrayGenerationOffer, repeatsPrevious, lastAssistantLine, notAgainNote, NOTHING_NEW_REPLY,
   isSearchPromise, withoutSearchPromises, ALREADY_SEARCHED_NOTE, searchFallbackReply, isSearchProgressQuestion, searchProgressReply,
   claimSentences, claimBacked, withoutFalseClaim, ClaimKind, Ran } from './chatReplies';
@@ -8276,7 +8276,8 @@ app.listen(PORT, "::1", (error?: NodeJS.ErrnoException) => {
 // it all, log the result, and keep a message for the chat if something is wrong.
 if ((process.env.PREFLIGHT_AT_STARTUP ?? "true").toLowerCase() !== "false") {
   setTimeout(() => {
-    runAndLogPreflight("startup")
+    // If only the speech service is missing it is probably still loading: startupResults checks again a minute later before anything is said.
+    startupResults(runAndLogPreflight, ms => new Promise<void>(resolve => setTimeout(resolve, ms)))
       .then(results => {
         const text = startupNotice(results);
         if (text) pendingStartupNotice = { text, at: Date.now() };

@@ -5,7 +5,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { runPreflight, startupNotice, summaryLine, formatList, logText, appendLog, problemsOf, Check, Probe, PreflightConfig, PRIVATE_PATHS } from "../preflight";
+import { runPreflight, startupNotice, startupResults, speechStillLoading, summaryLine, formatList, logText, appendLog, problemsOf, Check, Probe, PreflightConfig, PRIVATE_PATHS } from "../preflight";
 
 let failed = 0;
 const eq = (name: string, got: unknown, want: unknown) => {
@@ -112,6 +112,24 @@ const by = (rs: Check[], id: string) => rs.find(r => r.id === id)!;
   fs.writeFileSync(file, "x".repeat(250_000)); appendLog(file, "new\n");
   eq("log: a big log is rotated, not grown forever", [fs.readFileSync(file, "utf8"), fs.existsSync(file + ".old")], ["new\n", true]);
   fs.rmSync(dir, { recursive: true, force: true });
+
+  // Startup: speech missing at first is probably still loading, so check again before warning
+  const waits: number[] = [];
+  const wait = async (ms: number) => { waits.push(ms); };
+  const ran: string[] = [];
+  const sequence = (...answers: Check[][]) => async (source: string) => { ran.push(source); return answers[Math.min(ran.length, answers.length) - 1]; };
+  eq("speech missing: noticed as loading", [speechStillLoading(noSpeech), speechStillLoading(healthy), speechStillLoading(noSearch)], [true, false, false]);
+  const loaded = await startupResults(sequence(noSpeech, healthy), wait, 5);
+  eq("speech late: rechecked once, no warning", [ran, waits, startupNotice(loaded)], [["startup", "startup recheck"], [5], null]);
+  ran.length = 0; waits.length = 0;
+  const stillDown = await startupResults(sequence(noSpeech, noSpeech), wait, 5);
+  eq("speech still down after the recheck: warned", [ran, startupNotice(stillDown)?.startsWith("Startup check: the speech service isn't running")], [["startup", "startup recheck"], true]);
+  ran.length = 0; waits.length = 0;
+  const fine = await startupResults(sequence(healthy), wait, 5);
+  eq("healthy: no recheck, no waiting", [ran, waits, startupNotice(fine)], [["startup"], [], null]);
+  ran.length = 0; waits.length = 0;
+  const searchOnly = await startupResults(sequence(noSearch), wait, 5);
+  eq("another problem: reported straight away", [ran, waits, startupNotice(searchOnly) !== null], [["startup"], [], true]);
 
   console.log(failed ? `${failed} preflight check(s) failed` : "all preflight checks passed");
   process.exit(failed ? 1 : 0);
