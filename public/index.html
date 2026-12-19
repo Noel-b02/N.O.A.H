@@ -2370,7 +2370,8 @@
           const report = data.reportUrl ? { url: data.reportUrl, title: data.reportTitle || 'research report' } : null;
           appendMessage('assistant', data.response, model, image, data.comparison || null, report);
           settingsProblems.forEach(p => appendMessage('system', p));
-          speakReply(data.response);
+          // "What song is this?" listens next, so Noah stays quiet or he'd be on the recording.
+          if (!data.listenForSong) speakReply(data.response);
         }
 
         // A model edited or opened by chat: show the new version in the viewer.
@@ -2382,6 +2383,9 @@
 
         // "Scan my face" — show the camera with the outline to fit into.
         if (data.faceScan?.started) openFaceScan();
+
+        // "What song is this?" — record the room for a few seconds and have it named.
+        if (data.listenForSong) identifySong();
 
         if (data.hasProposedChanges) {
           setCoreState('alert');
@@ -2918,6 +2922,108 @@
         startRecording();
       }
     });
+
+    // --- "What song is this?" ---
+    // Records the room for a few seconds with every microphone filter OFF (noise suppression and
+    // echo cancellation exist to delete exactly the music we want to hear), turns the clip into a
+    // WAV, and sends it to /api/song, which asks AudD. Noah's reply to the question isn't spoken,
+    // so he isn't on the recording.
+    const SONG_CLIP_MS = 12000;
+    const SONG_MIN_PEAK = 0.02; // quieter than this is silence, not music: don't spend a request on it
+    let songListening = false;
+
+    async function clipToWav(blob) {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      try {
+        const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+        const n = decoded.length;
+        const channels = decoded.numberOfChannels;
+        const mono = new Float32Array(n);
+        for (let c = 0; c < channels; c++) {
+          const data = decoded.getChannelData(c);
+          for (let i = 0; i < n; i++) mono[i] += data[i] / channels;
+        }
+        let peak = 0;
+        for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(mono[i]));
+        const rate = decoded.sampleRate;
+        const buffer = new ArrayBuffer(44 + n * 2);
+        const view = new DataView(buffer);
+        const tag = (offset, text) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
+        tag(0, 'RIFF'); view.setUint32(4, 36 + n * 2, true); tag(8, 'WAVE'); tag(12, 'fmt ');
+        view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+        view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+        tag(36, 'data'); view.setUint32(40, n * 2, true);
+        for (let i = 0; i < n; i++) {
+          const x = Math.max(-1, Math.min(1, mono[i]));
+          view.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+        }
+        return { wav: new Blob([buffer], { type: 'audio/wav' }), peak };
+      } finally {
+        ctx.close();
+      }
+    }
+
+    async function identifySong() {
+      if (songListening || isRecording || isStarting) {
+        appendMessage('system', 'ALREADY LISTENING — TRY AGAIN IN A MOMENT.');
+        return;
+      }
+      songListening = true;
+      interruptSpeech();
+      let stream = null;
+      let statusId = null;
+      let cleanupVisualizer = null;
+      try {
+        stream = await getMicStream({ echoCancellation: false, noiseSuppression: false, autoGainControl: false });
+        statusId = appendMessage('system', 'LISTENING FOR A SONG...');
+        showMicVisualizer('bg-cyan-400');
+        cleanupVisualizer = attachVisualizer(stream);
+
+        const chunks = [];
+        const recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+        const stopped = new Promise((resolve) => { recorder.onstop = resolve; });
+        recorder.start();
+        await new Promise((resolve) => setTimeout(resolve, SONG_CLIP_MS));
+        recorder.stop();
+        await stopped;
+        stream.getTracks().forEach(track => track.stop());
+        stream = null;
+        cleanupVisualizer(); cleanupVisualizer = null;
+        hideMicVisualizer();
+        removeMessage(statusId);
+
+        const { wav, peak } = await clipToWav(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }));
+        if (peak < SONG_MIN_PEAK) {
+          appendMessage('system', 'I DIDN\'T HEAR ANYTHING — CHECK THE MICROPHONE IN SETTINGS, OR MOVE THE MUSIC CLOSER.');
+          return;
+        }
+
+        setCoreState('thinking');
+        statusId = appendMessage('system', 'NAMING THE SONG...');
+        const response = await fetch('/api/song', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav });
+        removeMessage(statusId);
+        statusId = null;
+        const data = await response.json().catch(() => ({ error: 'unreadable answer' }));
+        if (data.error) {
+          appendMessage('system', `SONG LOOKUP FAILED: ${data.error}`);
+          return;
+        }
+        appendMessage('assistant', data.response);
+        if (data.song?.link) appendMessage('system', `LISTEN: ${data.song.link}`);
+        speakReply(data.response);
+      } catch (err) {
+        console.error('Song listening failed:', err);
+        appendMessage('system', err && err.name === 'NotAllowedError' ? 'MICROPHONE ACCESS DENIED OR UNAVAILABLE.' : 'COULDN\'T LISTEN FOR THE SONG.');
+      } finally {
+        if (statusId) removeMessage(statusId);
+        if (stream) stream.getTracks().forEach(track => track.stop());
+        if (cleanupVisualizer) cleanupVisualizer();
+        hideMicVisualizer();
+        setCoreState('idle');
+        songListening = false;
+      }
+    }
 
     let messageIdCounter = 0;
 

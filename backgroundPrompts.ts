@@ -135,7 +135,7 @@ Reply with exactly one word: YES or NO.`;
 // something (FACES/VOICES actions, IMAGE, 3D) still need their keywords too — this only
 // confirms them. SETTINGS/MEMORY have their own checks; they're here so
 // those messages aren't forced into another label.
-export const INTENT_LABELS = ["CAMERA", "FACES", "VOICES", "WEATHER", "NEWS", "SEARCH", "RESEARCH", "RECALL", "STATUS", "HARDWARE", "MODELS", "IMAGE", "3D", "SETTINGS", "MEMORY", "CORRECTION", "BIG", "CHAT"] as const;
+export const INTENT_LABELS = ["CAMERA", "FACES", "VOICES", "WEATHER", "NEWS", "SEARCH", "RESEARCH", "SONG", "RECALL", "STATUS", "HARDWARE", "MODELS", "IMAGE", "3D", "SETTINGS", "MEMORY", "CORRECTION", "BIG", "CHAT"] as const;
 export type Intent = typeof INTENT_LABELS[number];
 
 // What each label means, shared by the labelling prompt and the one that works
@@ -147,6 +147,7 @@ WEATHER - weather, temperature or forecast, anywhere
 NEWS - today's headlines or what's in the news generally
 SEARCH - needs up-to-date facts from the internet: results, scores, prices, release dates, recent events, opening times, anything that changes over time
 RESEARCH - asks Noah for a full written research report on a topic, which he reads many web pages for and takes about ten minutes to write ("do a deep research report on heat pumps", "write me a detailed report about EV batteries"). Only when a report or in-depth research is asked for: a quick question about a topic is CHAT or SEARCH
+SONG - asks Noah to name the song, tune or music that is playing right now, so he can listen to it ("what song is this?", "shazam this", "who sings this?"). Talking about music, or asking about a song by its name ("who wrote Yesterday?", "play some jazz"), is CHAT or SEARCH
 RECALL - what was said in earlier conversations with Noah ("what did we talk about yesterday?", "what did I tell you about my job?")
 STATUS - whether Noah's own services are working ("is everything up?", "why is core integrity low?")
 HARDWARE - the user's PC hardware: GPU, graphics card, VRAM

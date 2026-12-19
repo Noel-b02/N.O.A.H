@@ -136,6 +136,30 @@ async function fetchSpeechWithRetry(replyText: string, attempts = 4, delayMs = 2
   return null;
 }
 
+// After a "what song is this?" the next voice note is the music to name, not a message to Noah.
+// An audio file (a song clip sent as a file) is always treated as music. The window is short so a
+// voice note sent much later isn't taken for one.
+const SONG_WINDOW_MS = 3 * 60_000;
+let awaitingSongUntil = 0;
+
+async function handleSong(chatId: number | string, message: any): Promise<void> {
+  const fileId = message.voice?.file_id ?? message.audio?.file_id;
+  const mime = message.voice ? 'audio/ogg' : (message.audio?.mime_type || 'audio/mpeg');
+  awaitingSongUntil = 0;
+  const audioBuffer = await tgDownloadFile(await tgGetFile(fileId));
+  const res = await fetch(`${LOCAL_SERVER_URL}/api/song`, {
+    method: 'POST',
+    headers: { 'Content-Type': mime, 'X-Noah-Source': 'telegram' },
+    body: new Uint8Array(audioBuffer)
+  });
+  const data = await res.json().catch(() => ({ error: "Got an unreadable response from Noah." })) as { response?: string; error?: string; song?: { link?: string | null } };
+  if (data.error) {
+    await tgSendMessage(chatId, `Something went wrong: ${data.error}`);
+    return;
+  }
+  await tgSendMessage(chatId, `${data.response || "(no response)"}${data.song?.link ? `\n${data.song.link}` : ""}`);
+}
+
 async function handleMessage(message: any): Promise<void> {
   const chatId = message.chat.id;
 
@@ -163,6 +187,11 @@ async function handleMessage(message: any): Promise<void> {
     return;
   }
 
+  if (message.audio || (message.voice && Date.now() < awaitingSongUntil)) {
+    await handleSong(chatId, message);
+    return;
+  }
+
   let userMessage: string;
   let attachedImage: { base64: string; mimeType: string } | null = null;
 
@@ -187,7 +216,7 @@ async function handleMessage(message: any): Promise<void> {
     // still gets full parity with the web UI's text input.
     userMessage = message.caption || "Describe this image.";
   } else {
-    await tgSendMessage(chatId, "I can only handle text, voice notes, and photos right now.");
+    await tgSendMessage(chatId, "I can only handle text, voice notes, photos, and music clips right now.");
     return;
   }
 
@@ -200,6 +229,7 @@ async function handleMessage(message: any): Promise<void> {
     response?: string;
     error?: string;
     generatedImageUrl?: string;
+    awaitSong?: boolean;
   };
 
   if (data.error) {
@@ -209,6 +239,7 @@ async function handleMessage(message: any): Promise<void> {
 
   const replyText = data.response || "(no response)";
   await tgSendMessage(chatId, replyText);
+  if (data.awaitSong) awaitingSongUntil = Date.now() + SONG_WINDOW_MS;
 
   // Voice reply is best-effort — a speech-service hiccup shouldn't erase
   // the text reply the user already has. Retries specifically because of a

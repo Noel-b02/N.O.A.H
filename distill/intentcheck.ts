@@ -145,6 +145,18 @@ const CASES: C[] = [
   { m: "I did some research on my own about this yesterday", want: "CHAT" },
   { m: "what did the report say?", want: "CHAT", prev: "Here's your report on heat pumps. It is saved on your PC." },
   { m: "is the search working?", want: "STATUS" },
+  // SONG
+  { m: "what song is this?", want: "SONG" },
+  { m: "shazam this for me", want: "SONG" },
+  { m: "who sings this?", want: "SONG" },
+  { m: "can you tell me what song this is", want: "SONG" },
+  { m: "what's this song called?", want: "SONG" },
+  { m: "name this tune", want: "SONG" },
+  { m: "what's playing right now?", want: "SONG" },
+  { m: "what song is playing", want: "SONG" },
+  { m: "I love this song", want: "CHAT" },
+  { m: "who wrote Yesterday by the Beatles?", want: "CHAT" },
+  { m: "what's playing at the cinema tonight?", want: "SEARCH" },
   // CHAT
   { m: "hey Noah, how's it going?", want: "CHAT" },
   { m: "I'm really tired today, long shift.", want: "CHAT" },
@@ -164,12 +176,13 @@ const CASES: C[] = [
 ];
 
 // The keyword lists as they are in server.ts, tried in the same order.
-const src = fs.readFileSync(`${__dirname}/../server.ts`, "utf8") + fs.readFileSync(`${__dirname}/../research.ts`, "utf8");
+const src = fs.readFileSync(`${__dirname}/../server.ts`, "utf8") + fs.readFileSync(`${__dirname}/../research.ts`, "utf8") + fs.readFileSync(`${__dirname}/../songs.ts`, "utf8");
 const pattern = (name: string) => eval(src.match(new RegExp(`const ${name} = (/.*/[a-z]*);`))![1]) as RegExp;
 const KEYWORDS: [Intent, RegExp[]][] = [
   ["FACES", [pattern("FACE_LIST_PATTERN"), /\b(scan|remember|learn|forget|delete|enrol+)\b.{0,25}\bface\b|samples of me/i]],
   ["VOICES", [pattern("VOICE_TEACH_PATTERN"), pattern("VOICE_QUESTION_PATTERN"), /\b(?:forget|delete|remove|erase)\b.{0,20}\bvoice\b/i]],
   ["RESEARCH", [pattern("RESEARCH_TRIGGER_PATTERN")]],
+  ["SONG", [pattern("SONG_TRIGGER_PATTERN")]],
   ["RECALL", [pattern("RECALL_TRIGGER_PATTERN")]],
   ["STATUS", [pattern("STATUS_TRIGGER_PATTERN")]],
   ["CAMERA", [pattern("VISION_STATUS_TRIGGER_PATTERN"), pattern("SNAPSHOT_TRIGGER_PATTERN"), pattern("CAMERA_LOOK_PATTERN")]],
