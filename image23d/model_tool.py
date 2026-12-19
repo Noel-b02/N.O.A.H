@@ -8,6 +8,7 @@ One script, a few sub-commands, each printing one line of JSON on stdout:
   view    <work.ply> <view.glb>
   picture <work.ply> <out.png>   (a plain picture of the model, for something that looks at it)
   export  <work.ply> <out.stl|obj|3mf|ply|glb> [scale=<factor>]
+  explode <work.ply> <view.glb> [amount=<0.1-2>]   (an exploded view: each separate piece pulled out from the middle)
 
 The "work" mesh is the source of truth: a PLY in the model's own coordinates,
 treated as millimetres with Z up (what STL files and slicers use). The .glb is
@@ -76,6 +77,39 @@ def write_plain_view(mesh, glb_path):
     view.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
     view.apply_scale(0.001)
     view.export(glb_path)
+
+
+EXPLODE_COLOURS = [
+    (88, 166, 255), (255, 159, 67), (72, 207, 173), (237, 85, 101), (160, 137, 255),
+    (255, 206, 84), (79, 193, 233), (236, 135, 192), (160, 212, 104), (172, 146, 236),
+]
+EXPLODE_MAX_PIECES = 300   # past this the smallest bits are left out of the exploded view only
+
+
+def write_exploded(mesh, glb_path, amount=0.6):
+    """An exploded view for the viewer: every separate piece moved straight out from the middle of the
+    whole model by `amount` times its own distance from the middle, each in its own colour. The model
+    itself is untouched; this only writes a picture-file for looking at."""
+    pieces = mesh.split(only_watertight=False)
+    if len(pieces) < 2:
+        raise ToolError("This model is one single piece, so there is nothing to pull apart.")
+    pieces = sorted(pieces, key=lambda p: -len(p.faces))[:EXPLODE_MAX_PIECES]
+    lo, hi = mesh.bounds
+    centre = (lo + hi) / 2.0
+    size = float(np.linalg.norm(hi - lo)) or 1.0
+    moved = []
+    for i, piece in enumerate(pieces):
+        piece = piece.copy()
+        middle = piece.bounds.mean(axis=0)
+        direction = middle - centre
+        if np.linalg.norm(direction) < size * 1e-4:
+            direction = np.array([0.0, 0.0, size * 0.25])      # a piece right in the middle lifts straight up
+        piece.apply_translation(direction * amount)
+        piece.visual.face_colors = np.tile(np.array(EXPLODE_COLOURS[i % len(EXPLODE_COLOURS)] + (255,), dtype=np.uint8), (len(piece.faces), 1))
+        moved.append(piece)
+    os.makedirs(os.path.dirname(os.path.abspath(glb_path)), exist_ok=True)
+    write_plain_view(trimesh.util.concatenate(moved), glb_path)
+    return {"pieces": len(pieces)}
 
 
 def write_view(work_path, glb_path):
@@ -707,6 +741,11 @@ def main(argv):
     if cmd == "view":
         write_view(argv[2], argv[3])
         return {"ok": True}
+
+    if cmd == "explode":
+        params = parse_pairs(argv[4:])
+        amount = max(0.1, min(2.0, float(params.get("amount", 0.6))))
+        return {"ok": True, **write_exploded(trimesh.load(argv[2]), argv[3], amount)}
 
     if cmd == "picture":
         mesh = load_any(argv[2])

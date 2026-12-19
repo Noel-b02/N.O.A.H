@@ -8,18 +8,18 @@
        favicons per URL, so Noah's app window keeps showing the old one otherwise. -->
   <link rel="icon" type="image/png" href="/noah-icon.png?v=core">
 
-  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="/vendor/tailwind/tailwindcss-cdn.js"></script>
   <!-- 3D preview for generated meshes (converted to .glb server-side — see
        convertMeshToGlb in server.ts, Fusion itself needs .obj instead). -->
   <!-- The orb layout is on unless the orb was switched off in Settings. Set before first paint so nothing jumps. -->
   <script>try { if (localStorage.getItem('noah.orbMode') !== 'off') document.documentElement.classList.add('orb-layout'); } catch (e) { document.documentElement.classList.add('orb-layout'); }</script>
   <!-- Local copy of three.js for the background orb (works offline). Import maps have to come before the first module script. -->
   <script type="importmap">{"imports":{"three":"/vendor/three/build/three.module.min.js","three/addons/":"/vendor/three/examples/jsm/"}}</script>
-  <script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@3.1.1/dist/model-viewer.min.js"></script>
+  <script type="module" src="/vendor/model-viewer/model-viewer.min.js"></script>
   <script type="module" src="/orb.js"></script>
   <script src="/echoguard.js"></script>
   <!-- Sci-Fi Google Fonts -->
-  <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;600;900&family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+  <link href="/vendor/fonts/fonts.css" rel="stylesheet">
   
   <style>
     /* Base configuration */
@@ -93,6 +93,15 @@
     }
     body.panel-resizing { cursor: col-resize; user-select: none; }
     body.panel-resizing model-viewer, body.panel-resizing iframe { pointer-events: none; }
+    /* "What I did" card under a reply: closed by default, a line of small print. */
+    .noah-trace { margin-top: 0.75rem; font-family: 'Share Tech Mono', monospace; font-size: 10px; letter-spacing: 0.08em; color: rgba(148,163,184,0.75); }
+    .noah-trace > summary { cursor: pointer; list-style: none; user-select: none; text-transform: uppercase; }
+    .noah-trace > summary::-webkit-details-marker { display: none; }
+    .noah-trace > summary::before { content: '\25B8  '; }
+    .noah-trace[open] > summary::before { content: '\25BE  '; }
+    .noah-trace > summary:hover { color: rgba(226,232,240,0.95); }
+    .noah-trace .trace-body { margin-top: 0.4rem; padding-left: 0.9rem; border-left: 1px solid rgba(148,163,184,0.25); line-height: 1.6; }
+    .noah-trace .trace-ms { float: right; margin-left: 1.5rem; opacity: 0.8; }
     /* The numbered badges on parts you have picked (model-viewer places them on the model). */
     .pick-badge { display: block; width: 22px; height: 22px; margin: -11px 0 0 -11px; line-height: 18px; text-align: center; border-radius: 50%;
       background: #f59e0b; color: #0b1020; border: 2px solid #fff; font: 700 12px ui-monospace, monospace; pointer-events: none;
@@ -493,6 +502,9 @@
         <button onclick="downloadModel('obj')" class="border border-cyan-500/30 text-cyan-400 px-3 py-1.5 rounded hover:bg-cyan-500/10 transition duration-300">OBJ</button>
         <button onclick="downloadModel('ply')" class="border border-cyan-500/30 text-cyan-400 px-3 py-1.5 rounded hover:bg-cyan-500/10 transition duration-300">PLY</button>
         <span class="flex-1"></span>
+        <!-- Only when the model is made of several separate pieces -->
+        <button id="model-explode-btn" onclick="toggleExploded()" class="hidden border border-cyan-500/30 text-cyan-400 px-3 py-1.5 rounded hover:bg-cyan-500/10 transition duration-300" title="Pull the separate pieces apart to look at them (the model itself isn't changed)">Pull apart</button>
+        <input id="model-explode-amount" type="range" min="0.2" max="1.6" step="0.2" value="0.6" onchange="reloadExploded()" class="hidden w-20 accent-cyan-400" title="How far apart">
         <button id="model-undo-btn" onclick="undoCurrentModel()" class="border border-amber-500/40 text-amber-400 px-3 py-1.5 rounded hover:bg-amber-500/10 transition duration-300">Undo last edit</button>
       </div>
 
@@ -691,6 +703,16 @@
         </div>
 
         <div class="space-y-2">
+          <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Privacy audit</h3>
+          <p class="text-xs text-slate-500 leading-relaxed">A report of everything that could leave this PC: the outside sites Noah has contacted since he started (names and counts only, never what was sent), the addresses this page loads from, and any open connection to the outside right now. It only reads; it sends nothing.</p>
+          <div class="flex items-center gap-3">
+            <button id="privacy-audit-btn" onclick="runPrivacyAudit()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">Run audit</button>
+            <span id="privacy-audit-status" class="text-[10px] text-slate-500 font-mono uppercase tracking-widest"></span>
+          </div>
+          <div id="privacy-audit-result" class="hidden space-y-3 text-[11px] font-mono text-slate-400 leading-relaxed"></div>
+        </div>
+
+        <div class="space-y-2">
           <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Camera</h3>
           <p class="text-xs text-slate-500 leading-relaxed">Face recognition ("who's there?", greeting you when you sit down). When off, the camera isn't used at all.</p>
           <div class="flex items-center gap-3">
@@ -734,7 +756,57 @@
 
     // Models you brought in show their size, a way to get the file back, and an
     // undo for the last in-place edit; generated models show none of that.
-    function showModelTools(editable, canUndo, size) {
+    // "Pull apart": an exploded view of a model with several separate pieces (built by the server on demand).
+    let currentModelPieces = 0;
+    let explodedOn = false;
+    let normalModelUrl = '';
+    const explodeBtn = document.getElementById('model-explode-btn');
+    const explodeAmountEl = document.getElementById('model-explode-amount');
+
+    function updateExploded() {
+      const available = currentModelPieces > 1;
+      explodeBtn.classList.toggle('hidden', !available);
+      explodeBtn.textContent = explodedOn ? 'Put back together' : 'Pull apart (' + currentModelPieces + ')';
+      explodeAmountEl.classList.toggle('hidden', !(available && explodedOn));
+    }
+
+    function explodedUrl() {
+      return '/api/models/' + currentModelId + '/exploded.glb?amount=' + explodeAmountEl.value;
+    }
+
+    async function toggleExploded() {
+      if (!currentModelId || currentModelPieces < 2) return;
+      if (explodedOn) {
+        explodedOn = false;
+        modelViewerEl.setAttribute('src', normalModelUrl);
+        updateExploded();
+        return;
+      }
+      explodeBtn.disabled = true;
+      explodeBtn.textContent = 'Working...';
+      try {
+        const check = await fetch(explodedUrl());      // builds and caches it, so a failure can be shown in words
+        if (!check.ok) {
+          const detail = await check.json().catch(() => ({}));
+          appendMessage('system', 'COULDN\'T PULL IT APART: ' + (detail.error || check.status));
+        } else {
+          explodedOn = true;
+          modelViewerEl.setAttribute('src', explodedUrl());
+        }
+      } catch (err) {
+        appendMessage('system', 'COULDN\'T PULL IT APART: request dropped.');
+      }
+      explodeBtn.disabled = false;
+      updateExploded();
+    }
+
+    function reloadExploded() {
+      if (explodedOn && currentModelId) modelViewerEl.setAttribute('src', explodedUrl());
+    }
+
+    function showModelTools(editable, canUndo, size, pieces) {
+      currentModelPieces = editable ? (pieces || 0) : 0;
+      updateExploded();
       modelViewerSizeEl.textContent = size ? `${size} (taking the file as millimetres)` : '';
       modelViewerSizeEl.classList.toggle('hidden', !(editable && size));
       modelToolsEl.classList.toggle('hidden', !editable);
@@ -745,6 +817,8 @@
 
     function openModelViewerPanel(modelId, modelUrl, subject, saved = false) {
       currentModelId = modelId;
+      normalModelUrl = modelUrl;
+      explodedOn = false;
       showModelTools(false, false, null);
       modelViewerEl.setAttribute('src', modelUrl);
       modelViewerSubjectEl.textContent = subject;
@@ -755,6 +829,61 @@
       agentPanel.classList.add('hidden');
       closeSettingsPanel();
       modelViewerPanel.classList.remove('hidden');
+    }
+
+    // Settings > Privacy audit. Everything is put on the page with textContent, never as HTML.
+    async function runPrivacyAudit() {
+      const btn = document.getElementById('privacy-audit-btn');
+      const statusEl = document.getElementById('privacy-audit-status');
+      const box = document.getElementById('privacy-audit-result');
+      btn.disabled = true;
+      statusEl.textContent = 'checking...';
+      try {
+        const res = await fetch('/api/privacy-audit');
+        const r = await res.json();
+        if (!res.ok) throw new Error(r.error || res.status);
+        box.textContent = '';
+        const section = (title, lines, empty) => {
+          const wrap = document.createElement('div');
+          const h = document.createElement('div');
+          h.className = 'text-cyan-300/80 uppercase tracking-widest text-[10px] mb-1';
+          h.textContent = title;
+          wrap.appendChild(h);
+          if (!lines.length) {
+            const p = document.createElement('div');
+            p.className = 'text-emerald-400/80';
+            p.textContent = empty;
+            wrap.appendChild(p);
+          }
+          for (const line of lines) {
+            const p = document.createElement('div');
+            p.textContent = line;
+            wrap.appendChild(p);
+          }
+          box.appendChild(wrap);
+        };
+        const when = (t) => new Date(t).toLocaleTimeString();
+        section('Noah has contacted (since he started)',
+          r.serverContacted.map(h => h.host + ' x' + h.count + ', last ' + when(h.lastAt) + ': ' + h.why),
+          'No outside site yet.');
+        section('This page loads from',
+          r.pageReferences.map(p => p.host + ' (' + p.files.join(', ') + ')'),
+          'Nothing outside this PC: the page works offline.');
+        section('Open connections to the outside right now',
+          r.connections === null ? ['Couldn\'t take the snapshot.'] : r.connections.map(c => c.process + ' -> ' + c.remote + (c.guess ? ' (' + c.guess + ')' : '')),
+          'None from Noah or Ollama.');
+        section('Features that use the internet',
+          r.features.map(f => (f.on ? 'ON  ' : 'off ') + f.name + ': ' + f.goesTo + ' (' + f.when + ')'), '');
+        const note = document.createElement('div');
+        note.className = 'text-slate-600';
+        note.textContent = r.note;
+        box.appendChild(note);
+        box.classList.remove('hidden');
+        statusEl.textContent = 'done';
+      } catch (err) {
+        statusEl.textContent = 'failed: ' + (err && err.message ? err.message : err);
+      }
+      btn.disabled = false;
     }
 
     // Fetches the model's CURRENT filename/url by id rather than trusting
@@ -772,7 +901,7 @@
         }
         const data = await res.json();
         openModelViewerPanel(data.id, data.url, data.subject, data.saved);
-        showModelTools(data.editable, data.canUndo, data.size);
+        showModelTools(data.editable, data.canUndo, data.size, data.pieces);
       } catch (err) {
         console.error('Failed to fetch model info:', err);
         appendMessage('system', 'COULDN\'T LOAD MODEL: request dropped.');
@@ -2548,7 +2677,7 @@
           // just finish what was already queued.
           const finalText = (data.response || '').trim();
           const streamed = live.text.trim();
-          if (finalText) setMessageText(live.id, finalText);
+          if (finalText) { setMessageText(live.id, finalText); addTraceCard(live.id, data.trace); }
           else removeMessage(live.id);
           if (live.speech) {
             if (finalText.startsWith(streamed)) live.speech.push(finalText.slice(streamed.length));
@@ -2559,7 +2688,8 @@
           const model = data.modelId ? { id: data.modelId, url: data.modelUrl, subject: data.modelSubject } : null;
           const image = data.imageId ? { id: data.imageId, url: data.generatedImageUrl, subject: data.imageSubject } : null;
           const report = data.reportUrl ? { url: data.reportUrl, title: data.reportTitle || 'research report' } : null;
-          appendMessage('assistant', data.response, model, image, data.comparison || null, report);
+          const replyId = appendMessage('assistant', data.response, model, image, data.comparison || null, report);
+          addTraceCard(replyId, data.trace);
           settingsProblems.forEach(p => appendMessage('system', p));
           // "What song is this?" listens next, so Noah stays quiet or he'd be on the recording.
           if (!data.listenForSong) speakReply(data.response);
@@ -3320,6 +3450,34 @@
           `).join('')}
         </div>
       `;
+    }
+
+    // The "what I did" card: what Noah actually did to answer (from the server's trace), as a closed
+    // <details> under the reply. Built with textContent: labels can contain host and tool names.
+    function formatTraceMs(ms) { return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + ' s'; }
+    function addTraceCard(messageId, trace) {
+      const host = document.getElementById(messageId);
+      if (!host || !trace || host.querySelector('.noah-trace')) return;
+      const card = document.createElement('details');
+      card.className = 'noah-trace';
+      const summary = document.createElement('summary');
+      summary.textContent = 'what I did \u00B7 ' + formatTraceMs(trace.totalMs || 0);
+      const body = document.createElement('div');
+      body.className = 'trace-body';
+      const lines = [['I took this as ' + (trace.understood || 'a message'), null]];
+      for (const s of trace.steps || []) {
+        const label = [s.label, s.detail].filter(Boolean).join(' \u2014 ');
+        lines.push([label, s.ms]);
+      }
+      if (!(trace.steps || []).length) lines.push(['Answered without calling a model, a service or a tool.', null]);
+      for (const [text, ms] of lines) {
+        const row = document.createElement('div');
+        if (ms !== null) { const t = document.createElement('span'); t.className = 'trace-ms'; t.textContent = formatTraceMs(ms); row.appendChild(t); }
+        row.appendChild(document.createTextNode(text));
+        body.appendChild(row);
+      }
+      card.append(summary, body);
+      host.appendChild(card);
     }
 
     function appendMessage(sender, text, model = null, image = null, comparison = null, report = null) {

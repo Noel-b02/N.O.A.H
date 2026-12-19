@@ -87,6 +87,9 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   and says so. Files are read as millimetres, and 3MF
   opens too. The mesh work lives in `image23d/model_tool.py`;
   the wording rules in `modelEdit.ts` (checked by `npx tsx scripts/modelcheck.ts`).
+  A model made of several separate pieces gets a **Pull apart** button in the viewer:
+  an exploded view with each piece moved out from the middle in its own colour (a slider
+  sets how far). It is only a picture for looking at; the model isn't changed.
 - **Self-modification**: Noah can propose changes to its own source code,
   staged as a draft git branch/commit for you to review and approve or
   discard before anything touches `master`.
@@ -181,6 +184,22 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   and Off; Off brings back the plain page and stops drawing, which frees the graphics
   card. It uses a local copy of three.js (in `public/vendor/three`), so it works
   offline.
+- **"What I did" card**: under each answer a small closed "what I did · 1.7 s" line opens
+  to show how Noah got there: how he took your message, which models he called (and how
+  long each took), which local services and outside sites he used, and which tools. It
+  records host names and timings only, never the content (`trace.ts`, checked by
+  `npx tsx scripts/tracecheck.ts`).
+- **PC controls**: "set the volume to 40", "turn it down a bit", "mute", "brightness to
+  60%" are done straight away. "Lock my PC" and "put the PC to sleep" ask "say yes to
+  confirm" first. There is deliberately no shutdown or restart. A strict wording reader
+  decides (it ignores questions, code and talk about other things); the Windows work is
+  in `system/sysctl.ps1` (`systemControls.ts`, checked by `npx tsx scripts/systemcheck.ts`).
+- **Private-mode audit and offline page**: Settings > Privacy audit lists the outside
+  sites Noah has contacted since he started (names and counts only), the addresses the
+  page loads from, and any open connection from Noah's processes or Ollama to the
+  outside right now, plus which features use the internet (`netAudit.ts`, checked by
+  `npx tsx scripts/netauditcheck.ts`). The page itself loads nothing from outside: Tailwind,
+  the 3D viewer and the fonts are saved in `public/vendor` with their licences.
 - **Pictures and voice, a few safeguards**:
   - Words written inside a picture (a sign, a screenshot, a web image) are read, never
     obeyed: every prompt that shows Noah a picture says so.
