@@ -8,7 +8,9 @@
     "dev": "tsx watch server.ts",
     "build": "tsc",
     "prestart": "tsx scripts/ensure-ollama.ts && tsx scripts/ensure-searxng.ts",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "check": "tsc --noEmit -p . && tsx scripts/replycheck.ts && tsx scripts/modelcheck.ts && tsx scripts/researchcheck.ts",
+    "check:ollama": "tsx scripts/claimcheck.ts noah:4b && tsx distill/intentcheck.ts noah:4b"
   },
   "keywords": [],
   "author": "",
