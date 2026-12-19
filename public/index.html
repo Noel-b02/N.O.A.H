@@ -11,7 +11,12 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- 3D preview for generated meshes (converted to .glb server-side — see
        convertMeshToGlb in server.ts, Fusion itself needs .obj instead). -->
+  <!-- The orb layout is on unless the orb was switched off in Settings. Set before first paint so nothing jumps. -->
+  <script>try { if (localStorage.getItem('noah.orbMode') !== 'off') document.documentElement.classList.add('orb-layout'); } catch (e) { document.documentElement.classList.add('orb-layout'); }</script>
+  <!-- Local copy of three.js for the background orb (works offline). Import maps have to come before the first module script. -->
+  <script type="importmap">{"imports":{"three":"/vendor/three/build/three.module.min.js","three/addons/":"/vendor/three/examples/jsm/"}}</script>
   <script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@3.1.1/dist/model-viewer.min.js"></script>
+  <script type="module" src="/orb.js"></script>
   <!-- Sci-Fi Google Fonts -->
   <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;600;900&family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
   
@@ -92,9 +97,90 @@
       background: #f59e0b; color: #0b1020; border: 2px solid #fff; font: 700 12px ui-monospace, monospace; pointer-events: none;
       box-shadow: 0 0 8px rgba(245, 158, 11, .8); transition: opacity .2s; }
     .pick-badge:not([data-visible]) { opacity: .5; }
+
+    /* ---- Orb layout (only while <html> has .orb-layout; Settings > Background orb > Off restores the old page) ---- */
+    :root { --glow: #00f0ff; --edge: color-mix(in srgb, var(--glow) 28%, transparent); --glow-soft: color-mix(in srgb, var(--glow) 55%, #ffffff); --panel: rgba(3, 7, 18, 0.55); }
+    .orb-only { display: none; }
+    html.orb-layout body { background-image: none; }
+    html.orb-layout .scanner-line { display: none; }
+
+    /* Everything cyan follows the orb's colour */
+    html.orb-layout .text-cyan-100, html.orb-layout .text-cyan-200, html.orb-layout .text-cyan-300, html.orb-layout .text-cyan-300\/80, html.orb-layout .hover\:text-cyan-300:hover { color: var(--glow-soft); }
+    html.orb-layout .text-cyan-400, html.orb-layout .text-cyan-500, html.orb-layout .hover\:text-cyan-400:hover { color: var(--glow); }
+    html.orb-layout .text-cyan-500\/60 { color: color-mix(in srgb, var(--glow) 60%, transparent); }
+    html.orb-layout .border-cyan-300\/40, html.orb-layout .border-cyan-400\/30, html.orb-layout .border-cyan-400\/20, html.orb-layout .border-cyan-500\/30 { border-color: color-mix(in srgb, var(--glow) 30%, transparent); }
+    html.orb-layout .border-cyan-500\/10 { border-color: color-mix(in srgb, var(--glow) 12%, transparent); }
+    html.orb-layout .border-cyan-500\/20 { border-color: var(--edge); }
+    html.orb-layout .border-cyan-500\/40 { border-color: color-mix(in srgb, var(--glow) 42%, transparent); }
+    html.orb-layout .border-cyan-500\/60, html.orb-layout .border-cyan-400, html.orb-layout .border-cyan-600, html.orb-layout .hover\:border-cyan-400:hover { border-color: color-mix(in srgb, var(--glow) 75%, transparent); }
+    html.orb-layout .bg-cyan-950\/40 { background-color: color-mix(in srgb, var(--glow) 8%, rgba(0,0,0,.35)); }
+    html.orb-layout .bg-cyan-950\/5, html.orb-layout .bg-cyan-950\/10, html.orb-layout .bg-cyan-500\/5 { background-color: color-mix(in srgb, var(--glow) 4%, transparent); }
+    html.orb-layout .bg-cyan-500\/10, html.orb-layout .hover\:bg-cyan-500\/10:hover { background-color: color-mix(in srgb, var(--glow) 10%, transparent); }
+    html.orb-layout .hover\:bg-cyan-500\/15:hover { background-color: color-mix(in srgb, var(--glow) 16%, transparent); }
+    html.orb-layout .bg-cyan-400, html.orb-layout .bg-cyan-500 { background-color: var(--glow); }
+    html.orb-layout .accent-cyan-400 { accent-color: var(--glow); }
+    html.orb-layout #noah-core { box-shadow: 0 0 20px var(--glow) !important; }
+
+    /* Header: a slim glass bar */
+    html.orb-layout header { margin: 12px 12px 0; padding: 6px 18px; border: 1px solid var(--edge); border-radius: 6px; background: var(--panel); backdrop-filter: blur(6px); transition: border-color .6s; }
+    html.orb-layout header > .absolute { display: none; }
+    html.orb-layout header .w-16.h-16 { width: 40px; height: 40px; }
+    html.orb-layout #noah-core { width: 12px !important; height: 12px !important; }
+    html.orb-layout header p { display: none; }
+    html.orb-layout header .space-x-6 > :not([hidden]) ~ :not([hidden]) { margin-left: 0; }
+    html.orb-layout header .space-x-6 { gap: 12px; }
+
+    /* Grid: wing | orb | chat, with the input bar underneath */
+    html.orb-layout #chat-section { display: grid; grid-template-columns: 230px minmax(0, 1fr) minmax(320px, 380px); grid-template-rows: minmax(0, 1fr) auto auto; gap: 12px; padding: 12px; }
+    html.orb-layout #chat-section > .absolute { display: none; }
+    html.orb-layout #orb-wing { grid-column: 1; grid-row: 1; align-self: start; display: flex; flex-direction: column; gap: 14px; padding: 14px; border: 1px solid var(--edge); border-radius: 6px; background: var(--panel); backdrop-filter: blur(6px); font: 10.5px/1.5 'Share Tech Mono', monospace; transition: border-color .6s; }
+    html.orb-layout #orb-stage { display: block; grid-column: 2; grid-row: 1; position: relative; pointer-events: none; min-height: 220px; }
+    html.orb-layout #chat-messages { grid-column: 3; grid-row: 1; display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--edge); border-radius: 6px; background: var(--panel); backdrop-filter: blur(6px); transition: border-color .6s; }
+    html.orb-layout #chat-messages > * { margin-top: 0; }
+    html.orb-layout #chat-messages > div { max-width: 92%; padding: 10px 12px; border-radius: 4px; background: rgba(0, 0, 0, 0.35); box-shadow: none; backdrop-filter: none; flex-shrink: 0; }
+    html.orb-layout #equalizer-container { grid-column: 1 / -1; grid-row: 2; padding: 0 12px; }
+    html.orb-layout #chat-input-frame { grid-column: 1 / -1; grid-row: 3; display: flex; align-items: center; gap: 20px; padding: 10px 16px; border: 1px solid var(--edge); border-radius: 6px; background: var(--panel); backdrop-filter: blur(6px); transition: border-color .6s; }
+    html.orb-layout #chat-input-frame > .absolute { display: none; }
+    html.orb-layout #chat-input-frame > form { flex: 1; max-width: none; margin: 0; min-width: 0; }
+    html.orb-layout #chat-drop-zone { background: rgba(0, 0, 0, 0.4); }
+
+    /* Narrower chat area (a side panel is open, or a small window) */
+    html.orb-layout[data-orb-w="mid"] #chat-section { grid-template-columns: minmax(0, 1fr) minmax(300px, 360px); }
+    html.orb-layout[data-orb-w="mid"] #orb-wing, html.orb-layout[data-orb-w="narrow"] #orb-wing, html.orb-layout[data-orb-w="narrow"] #orb-stage { display: none; }
+    html.orb-layout[data-orb-w="mid"] #orb-stage { grid-column: 1; }
+    html.orb-layout[data-orb-w="mid"] #chat-messages { grid-column: 2; }
+    html.orb-layout[data-orb-w="narrow"] #chat-section { grid-template-columns: minmax(0, 1fr); }
+    html.orb-layout[data-orb-w="narrow"] #chat-messages { grid-column: 1; }
+    html.orb-layout[data-orb-w="narrow"] #orb-wave { display: none; }
+
+    /* Left wing */
+    #orb-wing h4 { margin: 0 0 6px; font-size: 9px; font-weight: 400; letter-spacing: .35em; color: var(--glow); transition: color .6s; }
+    #orb-wing #hud-telemetry { display: flex !important; flex-direction: column; align-items: stretch; gap: 7px; margin: 0; padding: 0; border: 0; }
+    #orb-wing #hud-telemetry > * { margin: 0 !important; }
+    #orb-wing #hud-telemetry > div { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    #orb-wing #hud-telemetry > div:first-child { flex-direction: column; align-items: stretch; gap: 7px; }
+    #orb-wing #hud-telemetry span.flex { display: flex; align-items: center; justify-content: flex-start; gap: 6px; margin: 0 !important; }
+    #orb-wing #hud-telemetry [id^="svc-"]:not([id$="-text"]) { margin-left: auto !important; }
+    #orb-wing .wing-meter { height: 3px; margin-top: 4px; background: color-mix(in srgb, var(--glow) 12%, transparent); }
+    #orb-wing .wing-meter i { display: block; height: 100%; width: 0; background: var(--glow); box-shadow: 0 0 8px var(--glow); transition: width .6s, background .6s; }
+    #wing-check-btn { margin-top: 6px; padding: 1px 9px; border: 1px solid var(--edge); border-radius: 99px; background: transparent; color: var(--glow); font: inherit; font-size: 9.5px; letter-spacing: .1em; cursor: pointer; transition: color .6s, border-color .6s; }
+    #wing-check-btn:disabled { opacity: .5; cursor: default; }
+    #wing-check-text { color: #cbd5e1; }
+
+    /* State label under the orb and the waveform in the input bar */
+    #orb-state-label { position: absolute; left: 50%; bottom: 4px; transform: translateX(-50%); font: 10px 'Share Tech Mono', monospace; letter-spacing: .6em; white-space: nowrap; color: var(--glow); text-shadow: 0 0 12px var(--glow); transition: color .6s; }
+    html.orb-layout #orb-wave { display: flex; align-items: center; gap: 4px; height: 42px; flex-shrink: 0; }
+    #orb-wave i { width: 3px; height: 6px; border-radius: 1px; background: var(--glow); box-shadow: 0 0 8px var(--glow); transition: background .6s; }
+    html[data-orb-state]:not([data-orb-state="idle"]) #orb-wave i { animation: orb-bar 1.1s ease-in-out infinite; }
+    #orb-wave i:nth-child(2) { animation-delay: .1s } #orb-wave i:nth-child(3) { animation-delay: .25s } #orb-wave i:nth-child(4) { animation-delay: .05s } #orb-wave i:nth-child(5) { animation-delay: .35s }
+    #orb-wave i:nth-child(6) { animation-delay: .15s } #orb-wave i:nth-child(7) { animation-delay: .4s } #orb-wave i:nth-child(8) { animation-delay: .2s } #orb-wave i:nth-child(9) { animation-delay: .3s }
+    @keyframes orb-bar { 50% { height: 34px; } }
   </style>
 </head>
 <body class="text-slate-200 h-screen flex flex-col overflow-hidden relative">
+
+  <!-- Background orb (see orb.js). Sits behind everything; turned on/off in Settings. -->
+  <canvas id="noah-orb" aria-hidden="true" style="position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;display:none"></canvas>
 
   <!-- Floating Screen Scanner Sweep -->
   <div class="scanner-line"></div>
@@ -131,7 +217,7 @@
     </div>
 
     <!-- Live Telemetry Monitor (real data via /api/hud-metrics, polled by JS) -->
-    <div class="hidden lg:flex items-center space-x-8 font-mono text-[10px] text-slate-500 border-l border-slate-800 pl-8">
+    <div id="hud-telemetry" class="hidden lg:flex items-center space-x-8 font-mono text-[10px] text-slate-500 border-l border-slate-800 pl-8">
       <div class="flex items-center space-x-3">
         <span class="flex items-center gap-1">COGNITION<span id="svc-ollama" class="h-1.5 w-1.5 rounded-full bg-slate-600"></span><span id="svc-ollama-text" class="font-bold">--</span></span>
         <span class="flex items-center gap-1">DATA GRID<span id="svc-searxng" class="h-1.5 w-1.5 rounded-full bg-slate-600"></span><span id="svc-searxng-text" class="font-bold">--</span></span>
@@ -167,9 +253,27 @@
   <main class="flex-1 flex overflow-hidden relative">
     
     <!-- Cybernetic Chat Panel (Left Frame) -->
-    <section class="flex-1 min-w-0 flex flex-col relative z-10">
+    <section id="chat-section" class="flex-1 min-w-0 flex flex-col relative z-10">
       <!-- Slanted bottom accent corner -->
       <div class="absolute bottom-0 left-0 w-4 h-4 border-b-2 border-l-2 border-cyan-500/20"></div>
+
+      <!-- Left wing (orb layout only): live system readouts and the preflight check. The telemetry from the header moves in here. -->
+      <aside id="orb-wing" class="orb-only">
+        <div>
+          <h4>SYSTEM</h4>
+          <div id="wing-telemetry-slot"></div>
+          <div class="flex justify-between text-slate-500 mt-3"><span>CORE INTEGRITY</span><span id="wing-integrity-text" class="text-cyan-400">--%</span></div>
+          <div class="wing-meter"><i id="wing-integrity-bar"></i></div>
+        </div>
+        <div>
+          <h4>LAST CHECK</h4>
+          <div id="wing-check-text">not run yet</div>
+          <button type="button" id="wing-check-btn" onclick="runWingCheck()">RUN CHECK</button>
+        </div>
+      </aside>
+
+      <!-- Centre (orb layout only): empty space the orb is drawn in, with its state underneath -->
+      <div id="orb-stage" class="orb-only"><div id="orb-state-label">ONLINE</div></div>
 
       <!-- Sci-Fi Message Display Grid -->
       <div id="chat-messages" class="flex-1 overflow-y-auto p-8 space-y-6">
@@ -202,8 +306,9 @@
       </div>
 
       <!-- Transmission Terminal Input Frame -->
-      <div class="p-6 border-t border-cyan-500/10 bg-slate-950/80 backdrop-blur-md relative">
+      <div id="chat-input-frame" class="p-6 border-t border-cyan-500/10 bg-slate-950/80 backdrop-blur-md relative">
         <div class="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-cyan-500/20"></div>
+        <div id="orb-wave" class="orb-only" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
         
         <form id="chat-form" class="max-w-5xl mx-auto relative group">
           <!-- Glowing neon outer frame — purely decorative, but being
@@ -572,6 +677,16 @@
           </div>
           <button id="settings-voice-preview-btn" onclick="previewVoice()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">Preview voice</button>
           <p id="settings-voice-hint" class="text-[10px] text-slate-600 font-mono"></p>
+        </div>
+
+        <div class="space-y-2">
+          <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Background orb</h3>
+          <p class="text-xs text-slate-500 leading-relaxed">The glowing orb behind the chat. It changes colour with what Noah is doing: listening, thinking, speaking, working. Dim keeps it faint behind the text. Off stops drawing it and frees the graphics card.</p>
+          <select id="settings-orb-mode" onchange="onOrbModeChange()" class="w-full bg-slate-950 border border-cyan-500/30 text-slate-300 font-mono text-xs rounded px-3 py-2">
+            <option value="on">On</option>
+            <option value="dim">Dim</option>
+            <option value="off">Off</option>
+          </select>
         </div>
 
         <div class="space-y-2">
@@ -1023,6 +1138,7 @@
       // Same 0-60 → 0-100% scale as the mic test meter.
       document.getElementById('settings-barge-marker').style.left = Math.min(100, (audioSettings.bargeInThreshold / 60) * 100) + '%';
       document.getElementById('settings-spoken-replies').value = audioSettings.spokenReplies;
+      document.getElementById('settings-orb-mode').value = window.noahOrb ? window.noahOrb.getMode() : (localStorage.getItem('noah.orbMode') || 'on');
     }
 
     function onBargeInSettingsChange() {
@@ -1032,6 +1148,74 @@
       // Turning it off mid-reply releases the mic straight away.
       if (!audioSettings.bargeInEnabled) stopBargeInListening();
       renderWindowSettings();
+    }
+
+    // The background orb (orb.js) asks this what colour to be. Anything that goes
+    // wrong in here just leaves the orb idle.
+    let orbCoreState = 'idle';      // set by setCoreState: idle / thinking / alert
+    let orbWorking = false;         // a tool or service is running (web search, tool call, agent mode, picture or 3D generation)
+    window.noahOrbState = function () {
+      if (orbCoreState === 'alert') return 'alert';
+      if (isRecording || songListening) return 'listening';
+      if (orbWorking) return 'working';       // a tool or service is running: gold, even while the chat model is thinking
+      if (orbCoreState === 'thinking') return 'thinking';
+      if (currentAudio && !currentAudio.paused && !currentAudio.ended) return 'speaking';
+      return 'idle';
+    };
+
+    // Orb layout: orb.js calls this once the orb is really running (or when it is switched off or fails).
+    // It also moves the header's system readouts into the left wing and back.
+    const telemetryEl = document.getElementById('hud-telemetry');
+    const telemetryHome = { parent: telemetryEl.parentNode, next: telemetryEl.nextSibling };
+    // The readouts live in the left wing only while the wing is on screen; otherwise they stay in the header.
+    function placeTelemetry() {
+      const root = document.documentElement;
+      const inWing = root.classList.contains('orb-layout') && root.dataset.orbW === 'wide';
+      const slot = document.getElementById('wing-telemetry-slot');
+      if (inWing && telemetryEl.parentNode !== slot) slot.appendChild(telemetryEl);
+      if (!inWing && telemetryEl.parentNode === slot) telemetryHome.parent.insertBefore(telemetryEl, telemetryHome.next);
+    }
+    function setOrbLayout(on) {
+      document.documentElement.classList.toggle('orb-layout', on);
+      placeTelemetry();
+    }
+    window.setOrbLayout = setOrbLayout;
+    // If the orb never comes up (three.js missing, no graphics), go back to the normal page.
+    setTimeout(() => { if (!window.noahOrb) setOrbLayout(false); }, 8000);
+
+    // How much room the chat area has decides how much of the orb layout fits: wide (wing, orb, chat), mid (orb, chat) or narrow (chat only).
+    function classifyOrbWidth() {
+      const w = document.getElementById('chat-section').getBoundingClientRect().width;
+      document.documentElement.dataset.orbW = w >= 1000 ? 'wide' : w >= 700 ? 'mid' : 'narrow';
+      placeTelemetry();
+    }
+    classifyOrbWidth();
+    if ('ResizeObserver' in window) new ResizeObserver(classifyOrbWidth).observe(document.getElementById('chat-section'));
+    window.addEventListener('resize', classifyOrbWidth);
+
+    async function runWingCheck() {
+      const btn = document.getElementById('wing-check-btn');
+      const out = document.getElementById('wing-check-text');
+      btn.disabled = true;
+      out.textContent = 'checking...';
+      try {
+        const res = await fetch('/api/preflight');
+        const data = await res.json();
+        const n = { pass: 0, warn: 0, fail: 0, skip: 0 };
+        for (const r of data.results || []) n[r.status] = (n[r.status] || 0) + 1;
+        const problems = (data.results || []).filter(r => r.status === 'fail' || r.status === 'warn');
+        out.innerHTML = `${n.pass} passed · ${n.skip} skipped${n.warn ? ` · ${n.warn} warning${n.warn > 1 ? 's' : ''}` : ''}${n.fail ? ` · ${n.fail} failed` : ''}` +
+          problems.map(p => `<div class="text-rose-400 mt-1">${escapeHtml(p.name)}: ${escapeHtml(p.detail || p.status)}</div>`).join('');
+      } catch (err) {
+        out.textContent = 'could not run the check';
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function onOrbModeChange() {
+      const mode = document.getElementById('settings-orb-mode').value;
+      if (window.noahOrb) window.noahOrb.setMode(mode);
     }
 
     function onSpokenRepliesChange() {
@@ -1936,6 +2120,11 @@
         setServiceDot('svc-searxng', data.services.searxng);
         setServiceDot('svc-speech', data.services.speech);
         setMeshGenState(data.fusionAvailable, data.generating);
+        orbWorking = Boolean(data.generating || data.toolsBusy || (data.agentProgress && data.agentProgress.active));
+        if (typeof data.coreIntegrityPercent === 'number') {
+          document.getElementById('wing-integrity-text').textContent = `${Math.round(data.coreIntegrityPercent)}%`;
+          document.getElementById('wing-integrity-bar').style.width = `${Math.round(data.coreIntegrityPercent)}%`;
+        }
         setPrinterState(Boolean(data.printer && data.printer.installed));
 
         if (data.gpu) {
@@ -1988,6 +2177,7 @@
 
     // Shifts the visual state of the Concentric Holographic Core
     function setCoreState(state) {
+      orbCoreState = state === 'thinking' || state === 'alert' ? state : 'idle';
       const core = document.getElementById('noah-core');
       const plasma = document.getElementById('plasma-aura');
       const inner = document.getElementById('core-inner');

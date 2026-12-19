@@ -16,6 +16,7 @@
 // prompt bloat, silently a no-op.
 
 import * as fs from 'fs';
+import { whileBusy } from './activity';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -185,7 +186,11 @@ ${toolList}
 `;
 }
 
-export async function callMcpTool(qualifiedName: string, args: Record<string, unknown>): Promise<string> {
+export function callMcpTool(qualifiedName: string, args: Record<string, unknown>): Promise<string> {
+  return whileBusy(() => callMcpToolNow(qualifiedName, args));
+}
+
+async function callMcpToolNow(qualifiedName: string, args: Record<string, unknown>): Promise<string> {
   const tool = mcpTools.find(t => t.qualifiedName === qualifiedName);
   if (!tool) {
     throw new Error(`No connected tool named "${qualifiedName}". Available: ${mcpTools.map(t => t.qualifiedName).join(', ') || '(none)'}`);

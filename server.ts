@@ -7,6 +7,7 @@ import dotenv from 'dotenv';
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import { Readable } from 'stream';
 import { startTelegramBot } from './telegram';
+import { toolsBusy } from './activity';
 import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSummary, callMcpTool, hasMcpTools } from './mcp';
 import { webSearch, WebSearchResult } from './search';
 import { getWeatherReport, placeFromMessage } from './weather';
@@ -4516,6 +4517,8 @@ app.get('/api/hud-metrics', async (_, res) => {
     ...(startupNoticeText ? { startupNotice: startupNoticeText } : {}),
     coreIntegrityPercent,
     generating: gpuExclusiveTaskRunning,
+    // A web search or tool call is running, or a long job (picture, 3D model); the page's orb shows it.
+    toolsBusy: toolsBusy() || runningJob !== null,
     fusionAvailable: fusionHealthy,
     services,
     printer: { installed: isBambuConnectInstalled() },

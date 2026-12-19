@@ -9,7 +9,7 @@
     "build": "tsc",
     "prestart": "tsx scripts/ensure-ollama.ts && tsx scripts/ensure-searxng.ts",
     "start": "node dist/server.js",
-    "check": "tsc --noEmit -p . && tsx scripts/replycheck.ts && tsx scripts/modelcheck.ts && tsx scripts/researchcheck.ts && tsx scripts/songcheck.ts && tsx scripts/preflightcheck.ts",
+    "check": "tsc --noEmit -p . && tsx scripts/replycheck.ts && tsx scripts/modelcheck.ts && tsx scripts/researchcheck.ts && tsx scripts/songcheck.ts && tsx scripts/activitycheck.ts && tsx scripts/preflightcheck.ts",
     "preflight": "tsx scripts/preflight.ts",
     "check:ollama": "tsx scripts/claimcheck.ts noah:4b && tsx distill/intentcheck.ts noah:4b"
   },
