@@ -113,6 +113,11 @@ const CASES: C[] = [
   { m: "I want to scan my face for the 3D printer", want: "3D" },
   { m: "design a phone stand I can 3D print", want: "3D" },
   { m: "turn this into a 3D model", want: "3D", image: true },
+  // Orders for the PC itself (volume, brightness, lock, sleep) are read by systemControls.ts, not labelled; these must stay ordinary:
+  { m: "the volume was far too loud at the gig last night", want: "CHAT" },
+  { m: "I turned the brightness down on my phone earlier", want: "CHAT" },
+  { m: "write a function that sets the volume to 50", want: "BIG" },
+  { m: "mute yourself", want: "SETTINGS" },
   // SETTINGS
   { m: "talk faster please", want: "SETTINGS" },
   { m: "change your voice to a British one", want: "SETTINGS" },

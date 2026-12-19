@@ -17,6 +17,7 @@
 
 import * as fs from 'fs';
 import { whileBusy } from './activity';
+import { currentTrace, addStep } from './trace';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -187,7 +188,15 @@ ${toolList}
 }
 
 export function callMcpTool(qualifiedName: string, args: Record<string, unknown>): Promise<string> {
-  return whileBusy(() => callMcpToolNow(qualifiedName, args));
+  return whileBusy(async () => {
+    const startedAt = Date.now();
+    try {
+      return await callMcpToolNow(qualifiedName, args);
+    } finally {
+      const trace = currentTrace();
+      if (trace) addStep(trace, { kind: "tool", label: `tool: ${qualifiedName}`, ms: Date.now() - startedAt });
+    }
+  });
 }
 
 async function callMcpToolNow(qualifiedName: string, args: Record<string, unknown>): Promise<string> {

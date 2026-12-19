@@ -12,6 +12,9 @@ import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSumm
 import { webSearch, WebSearchResult } from './search';
 import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
+import { parseSystemCommand, needsConfirm, confirmQuestion, runSystemCommand, SystemCommand } from "./systemControls";
+import { buildReport } from './netAudit';
+import { traceMiddleware, currentTrace, traceFields, setTraceIntent, withPurpose, noteModelCall, tracePhase, installFetchRecorder } from "./trace";
 import { IMAGE_TEXT_RULE, firstLookPrompt, parseFirstLook, unusablePictureReply, lookLine, FirstLook } from "./imageLook";
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, claimPrompt, parseClaim, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
@@ -34,6 +37,7 @@ const PORT = Number(process.env.PORT) || 3000;
 // Default express.json() body limit is 100kb — far too small for a
 // base64-encoded photo or document attachment (which also inflates ~33%
 // over the raw file size), so this needs raising explicitly.
+installFetchRecorder();   // notes each call a chat request makes, for the "what I did" card and the outside-host log
 app.use(express.json({ limit: "40mb" }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -376,6 +380,7 @@ function startJob(res: express.Response, kind: string, what: string): void {
 }
 
 function jobStep(step: string): void {
+  tracePhase(step);
   if (runningJob) runningJob.step = step;
 }
 
@@ -2618,6 +2623,10 @@ async function resolveSpeaker(message: string, voiceName: string | null = null):
 const visionError = (data: any, fallback: string) =>
   typeof data?.detail === "string" ? data.detail : data?.detail?.message ?? fallback;
 
+// "Lock the PC now?" / "Put the PC to sleep?" wait for a yes on the next message (a minute at most).
+const SYSTEM_CONFIRM_MS = 60 * 1000;
+let pendingSystemConfirm: { cmd: SystemCommand; createdAt: number } | null = null;
+
 // "That face looks like Joshua — save it as Sarah anyway?" and "Forget
 // Joshua's face?" wait for a yes on the next message.
 let pendingFaceConfirm:
@@ -3165,7 +3174,7 @@ async function takeCameraSnapshot(): Promise<CameraShot> {
 // itself fails or isn't in the expected form, so a hiccup here never stops the job the user asked for.
 async function firstLook(base64: string): Promise<FirstLook | null> {
   try {
-    const raw = await callOllamaModel(firstLookPrompt(), 120, CODE_MODEL, 90000, 0, [base64]);
+    const raw = await withPurpose("taking one look first", () => callOllamaModel(firstLookPrompt(), 120, CODE_MODEL, 90000, 0, [base64]));
     const look = parseFirstLook(raw);
     console.log(`[look] ${look ? (look.usable ? `looks like "${look.what}" (${look.detail})` : `nothing usable: ${look.reason}`) : `unclear answer ${JSON.stringify(raw.trim().slice(0, 80))}, carrying on`}`);
     return look;
@@ -4487,6 +4496,17 @@ app.get('/reports/:name', (req, res) => {
   res.type("html").send(reportPage(markdown, titleOf(markdown, req.params.name)));
 });
 
+// API: the private-mode audit. Which outside hosts the server has contacted (host names and counts only),
+// which outside addresses the page itself loads from, and which of Noah's processes hold an open connection
+// to anything beyond this PC right now. Read-only; nothing here sends anything anywhere.
+app.get('/api/privacy-audit', async (_req, res) => {
+  try {
+    res.json(await buildReport(__dirname));
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "The audit failed." });
+  }
+});
+
 app.get('/api/hud-metrics', async (_, res) => {
   const [ollamaHealthy, searxngHealthy, speechHealthy, fusionHealthy] = await Promise.all([
     isServiceHealthy(OLLAMA_URL.replace(/\/api\/generate$/, "/api/version")),
@@ -4664,8 +4684,27 @@ app.get('/api/models/:id', (req, res) => {
   if (!entry) return res.status(404).json({ success: false, error: "Model not found — it may already have been pruned or discarded." });
   res.json({
     success: true, id: entry.id, subject: entry.subject, url: `/generated-models/${entry.filename}`, saved: entry.saved,
-    editable: !!entry.editable, canUndo: !!entry.canUndo, size: entry.info ? sizeText(entry.info) : null
+    editable: !!entry.editable, canUndo: !!entry.canUndo, size: entry.info ? sizeText(entry.info) : null,
+    pieces: entry.editable ? (entry.info?.pieces ?? null) : null
   });
+});
+
+// An exploded view of a model you brought in: each separate piece pulled out from the middle, in its own
+// colour, built on demand from the model's work mesh (image23d/model_tool.py "explode") and cached beside it
+// until the model is edited. Only a picture for the viewer: the model itself is never changed.
+app.get('/api/models/:id/exploded.glb', async (req, res) => {
+  const entry = loadModelsIndex().find(e => e.id === req.params.id);
+  if (!entry) return res.status(404).json({ error: "Model not found — it may already have been pruned or discarded." });
+  const work = workMesh(entry.id);
+  if (!entry.editable || !fs.existsSync(work)) return res.status(400).json({ error: "Only models you brought in can be pulled apart." });
+  const amount = Math.max(0.1, Math.min(2, Number(req.query.amount) || 0.6));
+  const out = path.join(workFolder(entry.id), `exploded-${Math.round(amount * 100)}.glb`);
+  const stale = !fs.existsSync(out) || fs.statSync(out).mtimeMs < fs.statSync(work).mtimeMs;
+  if (stale) {
+    const made = await modelTool(["explode", work, out, `amount=${amount}`]);
+    if (!made.ok) return res.status(400).json({ error: made.error ?? "I couldn't pull that model apart." });
+  }
+  res.type("model/gltf-binary").sendFile(out);
 });
 
 // API: exempts a generated model from the MAX_UNSAVED_MODELS rotation —
@@ -5381,6 +5420,7 @@ app.post('/api/vision/live/:action', async (req, res) => {
 });
 
 // API: Send chat prompt to the assistant
+app.use('/api/chat', traceMiddleware);
 app.post('/api/chat', async (req, res) => {
   const { message: requestMessage, attachedImage, openModelId, currentDocumentId, channel, pickedPart } = req.body as {
     message: string;
@@ -5421,12 +5461,16 @@ app.post('/api/chat', async (req, res) => {
       res.setHeader("Cache-Control", "no-cache");
       res.flushHeaders();
       res.json = ((body: Record<string, unknown>) => {
-        res.end(JSON.stringify({ ...body, type: "done" }) + "\n");
+        res.end(JSON.stringify({ ...body, ...(body.error ? {} : traceFields(requestTrace)), type: "done" }) + "\n");
         return res;
       }) as typeof res.json;
     }
     if (!res.writableEnded) res.write(JSON.stringify(event) + "\n");
   }
+  // Every plain JSON answer carries the "what I did" record too (the web page shows it under the reply).
+  const requestTrace = currentTrace();
+  const plainJson = res.json.bind(res);
+  res.json = ((body: any) => plainJson(channel === "telegram" || !body || Array.isArray(body) || body.error ? body : { ...body, ...traceFields(requestTrace) })) as typeof res.json;
 
   const hasAttachedImage = !!attachedImage?.base64;
   // False both when nothing is attached and when the id is stale (e.g. the
@@ -5655,8 +5699,9 @@ app.post('/api/chat', async (req, res) => {
   try {
     // 30s: pays the chat model's reload if it was unloaded after idling,
     // which the reply would need anyway.
-    const raw = await callOllamaModel(intentPrompt({ message, tools: getMcpToolSummary(), previousReply: previousReplyTail, hasImage: hasAttachedImage, lessons: lessons.relevant(message).map(lessonLine) }), 5, CHAT_MODEL, 30000, 0);
+    const raw = await withPurpose("deciding what you meant", () => callOllamaModel(intentPrompt({ message, tools: getMcpToolSummary(), previousReply: previousReplyTail, hasImage: hasAttachedImage, lessons: lessons.relevant(message).map(lessonLine) }), 5, CHAT_MODEL, 30000, 0));
     intent = parseIntent(raw);
+    setTraceIntent(intent);
     console.log(`[intent] ${intent ?? `unclear ("${raw.trim()}") — using keywords`}`);
   } catch (err: any) {
     console.log(`[intent] check failed (${err.message}) — using keywords`);
@@ -5724,8 +5769,9 @@ app.post('/api/chat', async (req, res) => {
     // Nothing to learn from it ("no, I meant Belfast" is a detail of the same
     // request): sort it again without that label, so a follow-up still works.
     try {
-      const raw = await callOllamaModel(intentPrompt({ message, tools: getMcpToolSummary(), previousReply: previousReplyTail, hasImage: hasAttachedImage, lessons: lessons.relevant(message).map(lessonLine), noCorrection: true }), 5, CHAT_MODEL, 30000, 0);
+      const raw = await withPurpose("deciding what you meant", () => callOllamaModel(intentPrompt({ message, tools: getMcpToolSummary(), previousReply: previousReplyTail, hasImage: hasAttachedImage, lessons: lessons.relevant(message).map(lessonLine), noCorrection: true }), 5, CHAT_MODEL, 30000, 0));
       intent = parseIntent(raw) ?? "CHAT";
+      setTraceIntent(intent);
     } catch {
       intent = "CHAT";
     }
@@ -5767,6 +5813,36 @@ app.post('/api/chat', async (req, res) => {
     requestInFlight = false;
     return res.json({ response: reply, hasProposedChanges: false });
   };
+  // --- This PC: volume, mute and brightness happen straight away; lock and sleep are asked about first ---
+  const systemReply = (reply: string) => {
+    conversationHistory.push(`User${channelTag}: ${message}`);
+    conversationHistory.push(`Assistant${channelTag}: ${reply}`);
+    saveHistory();
+    requestInFlight = false;
+    return res.json({ response: reply, hasProposedChanges: false });
+  };
+  if (pendingSystemConfirm) {
+    const pending = pendingSystemConfirm;
+    pendingSystemConfirm = null;
+    if (Date.now() - pending.createdAt <= SYSTEM_CONFIRM_MS) {
+      if (MEMORY_YES_PATTERN.test(message)) { console.log(`[system] Confirmed: ${pending.cmd.kind}`); return systemReply(await runSystemCommand(pending.cmd)); }
+      if (MEMORY_NO_PATTERN.test(message)) return systemReply("Okay, I won't.");
+    }
+  }
+  // The 4B has no label for these (it files real orders under CHAT, and "what's the volume right now?" under SONG
+  // or STATUS), so the strict keyword reader decides: it needs an order about volume, brightness, mute, lock or
+  // sleep, and ignores code and how-to questions. Only labels for a clearly different job (camera, picture, 3D,
+  // web search, research...) keep a message away from it.
+  const SYSTEM_OK_LABELS: Intent[] = ["CHAT", "BIG", "SETTINGS", "SONG", "STATUS", "HARDWARE"];
+  const systemCommand = !hasAttachedImage && (!intent || SYSTEM_OK_LABELS.includes(intent)) ? parseSystemCommand(message) : null;
+  if (systemCommand) {
+    if (needsConfirm(systemCommand)) {
+      pendingSystemConfirm = { cmd: systemCommand, createdAt: Date.now() };
+      return systemReply(confirmQuestion(systemCommand));
+    }
+    console.log(`[system] ${JSON.stringify(systemCommand)}`);
+    return systemReply(await runSystemCommand(systemCommand));
+  }
   const VOICE_ACTION_LABELS: Intent[] = ["VOICES", "FACES", "CAMERA", "MEMORY", "SETTINGS", "CHAT"];
   const voiceTeachTarget = intentAllows(VOICE_ACTION_LABELS, voiceToTeach(message) !== null) ? voiceToTeach(message) : null;
   const voiceForgetTarget = intentAllows(VOICE_ACTION_LABELS, voiceToForget(message) !== null) ? voiceToForget(message) : null;
@@ -6727,7 +6803,7 @@ app.post('/api/chat', async (req, res) => {
     // Returns the full text either way, so everything after it is unchanged.
     const canStream = wantsStream && !wantsModification;
     async function callOllamaStreamed(prompt: string, numPredict: number, think: boolean): Promise<string> {
-      if (!canStream) return callOllama(prompt, numPredict, think);
+      if (!canStream) return withPurpose("writing the answer", () => callOllama(prompt, numPredict, think));
       const startedAt = Date.now();
       let firstTextAt = 0;
       let stats: { load_duration?: number; prompt_eval_count?: number; prompt_eval_duration?: number; eval_count?: number; eval_duration?: number } | null = null;
@@ -6796,6 +6872,7 @@ app.post('/api/chat', async (req, res) => {
       const secs = (ns?: number) => ((ns ?? 0) / 1e9).toFixed(2);
       console.log(`[stream] ${selectedModel}: first text ${firstTextAt ? ((firstTextAt - startedAt) / 1000).toFixed(2) + "s" : "never (tag)"}, done ${((Date.now() - startedAt) / 1000).toFixed(2)}s` +
         ` | load ${secs(stats?.load_duration)}s, prompt ${stats?.prompt_eval_count ?? "?"} tok in ${secs(stats?.prompt_eval_duration)}s, answer ${stats?.eval_count ?? "?"} tok in ${secs(stats?.eval_duration)}s`);
+      noteModelCall(selectedModel, Date.now() - startedAt, false, "writing the answer");
       return full;
     }
 
@@ -7631,7 +7708,7 @@ Now generate code for this request: "${message}"`;
         const lookPrompt = `${personality}\n\nYou just took this picture with your own camera, a moment ago, to answer the user — you can see it directly.${faceFact} Answer the user's question from what is actually visible in the picture, briefly and conversationally, as if you're looking at the room yourself. If the picture doesn't show the answer, say so. Never claim you can't see images. ${IMAGE_TEXT_RULE}\n\nUser: ${message}`;
         try {
           // CODE_MODEL: noah:4b is text-only; qwen3.5:9b can see images.
-          cameraReply = await callOllama(lookPrompt, 500, false, [shot.base64], CODE_MODEL);
+          cameraReply = await withPurpose("looking at the camera picture", () => callOllama(lookPrompt, 500, false, [shot.base64], CODE_MODEL));
         } catch (err: any) {
           cameraReply = `I took a picture but had trouble looking at it: ${err.message}`;
         }
@@ -7760,7 +7837,7 @@ Now generate code for this request: "${message}"`;
       try {
         // CODE_MODEL: noah:4b is text-only (built without the vision part),
         // and qwen3.5:9b can see images.
-        visionReply = await callOllama(visionPrompt, 500, false, [attachedImage!.base64], CODE_MODEL);
+        visionReply = await withPurpose("looking at your picture", () => callOllama(visionPrompt, 500, false, [attachedImage!.base64], CODE_MODEL));
       } catch (err: any) {
         visionReply = `I had trouble looking at that image: ${err.message}`;
       }
