@@ -43,3 +43,4 @@ distill/data/
 # Trained model weights and training environment
 distill/out/
 distill/venv/
+reports/
