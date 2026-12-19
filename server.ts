@@ -14,6 +14,7 @@ import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, claimPrompt, parseClaim, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { runResearch, extractResearchTopic, RESEARCH_TRIGGER_PATTERN, readReport, reportPage, titleOf } from './research';
+import { runPreflight, startupNotice, logText, appendLog, summaryLine, problemsOf, PreflightConfig } from './preflight';
 import { agentModeNote, dropStrayGenerationOffer, repeatsPrevious, lastAssistantLine, notAgainNote, NOTHING_NEW_REPLY,
   isSearchPromise, withoutSearchPromises, ALREADY_SEARCHED_NOTE, searchFallbackReply, isSearchProgressQuestion, searchProgressReply,
   claimSentences, claimBacked, withoutFalseClaim, ClaimKind, Ran } from './chatReplies';
@@ -4426,6 +4427,41 @@ app.get('/api/job-status', (_, res) => {
   res.json({ status: runningJob ? jobStatusReply(runningJob) : null });
 });
 
+// --- Preflight (preflight.ts): a read-only checklist of the real, running Noah ---
+const PREFLIGHT_LOG = path.join(__dirname, "logs", "preflight.log");
+const STARTUP_NOTICE_LIFETIME_MS = 30 * 60 * 1000;
+let pendingStartupNotice: { text: string; at: number } | null = null;
+
+function preflightConfig(): PreflightConfig {
+  return {
+    baseUrl: `http://127.0.0.1:${PORT}`,
+    ollamaBase: OLLAMA_URL.replace(/\/api\/generate$/, ""),
+    searxngUrl: SEARXNG_URL,
+    speechUrl: SPEECH_SERVICE_URL,
+    visionUrl: VISION_SERVICE_URL,
+    speechExpected: SPEECH_SERVICE_AUTOSTART,
+    visionExpected: isVisionEnabled(),
+    chatModel: CHAT_MODEL,
+    codeModel: CODE_MODEL,
+    publicDir: path.join(__dirname, "public"),
+    dataDirs: [path.join(__dirname, "memories", "history"), path.join(__dirname, "logs")],
+    historyFile: path.join(__dirname, HISTORY_FILE),
+  };
+}
+
+// Every run is written to logs/preflight.log, so there's a record of when something started failing.
+async function runAndLogPreflight(source: string) {
+  const results = await runPreflight(preflightConfig());
+  appendLog(PREFLIGHT_LOG, logText(results, new Date(), source));
+  console.log(`[preflight] ${source}: ${summaryLine(results)}${problemsOf(results).map(p => `\n  ${p.status.toUpperCase()} ${p.name}: ${p.detail}`).join("")}`);
+  return results;
+}
+
+app.get('/api/preflight', async (_, res) => {
+  const results = await runAndLogPreflight("manual");
+  res.json({ results, summary: summaryLine(results) });
+});
+
 // A saved research report as a page. The text is escaped by reportPage and the page runs no scripts.
 app.get('/reports/:name', (req, res) => {
   const markdown = readReport(REPORTS_DIR, req.params.name);
@@ -4468,7 +4504,15 @@ app.get('/api/hud-metrics', async (_, res) => {
     // Vision service unreachable — nothing to announce this tick.
   }
 
+  // The startup check's message, shown once by whichever page asks first (and dropped if nobody did for half an hour).
+  let startupNoticeText: string | null = null;
+  if (pendingStartupNotice) {
+    if (Date.now() - pendingStartupNotice.at <= STARTUP_NOTICE_LIFETIME_MS) startupNoticeText = pendingStartupNotice.text;
+    pendingStartupNotice = null;
+  }
+
   res.json({
+    ...(startupNoticeText ? { startupNotice: startupNoticeText } : {}),
     coreIntegrityPercent,
     generating: gpuExclusiveTaskRunning,
     fusionAvailable: fusionHealthy,
@@ -8629,6 +8673,19 @@ app.listen(PORT, "::1", (error?: NodeJS.ErrnoException) => {
   // A PC with IPv6 switched off has no ::1, which is fine.
   if (error && error.code !== "EADDRNOTAVAIL") console.warn(`[server] couldn't listen on ::1: ${error.message}`);
 });
+
+// Once everything has had time to start (the speech service and the models take a while), check
+// it all, log the result, and keep a message for the chat if something is wrong.
+if ((process.env.PREFLIGHT_AT_STARTUP ?? "true").toLowerCase() !== "false") {
+  setTimeout(() => {
+    runAndLogPreflight("startup")
+      .then(results => {
+        const text = startupNotice(results);
+        if (text) pendingStartupNotice = { text, at: Date.now() };
+      })
+      .catch(err => console.warn("[preflight] startup check failed to run:", err.message));
+  }, 25_000);
+}
 
 // Archive whatever's in the active session before the process actually exits,
 // so Ctrl+C behaves the same as typing "end session" instead of leaving
