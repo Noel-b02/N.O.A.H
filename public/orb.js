@@ -208,6 +208,7 @@ function start() {
   const label = document.getElementById('orb-state-label');
   const root = document.documentElement;
   let shownState = '', shownColour = '';
+  let voice = 0;                         // smoothed real loudness, 0..1
   const cur = { mid: new THREE.Color(STATES.idle[0]), speed: 1, pulse: 0.012, motion: 0 };
   const tmp = new THREE.Color();
   let last = performance.now();
@@ -241,7 +242,14 @@ function start() {
     ico.material.color.copy(cur.mid);
     glow.material.color.copy(cur.mid);
 
-    const level = cur.motion * (0.5 + 0.5 * Math.sin(t * 7.3) * Math.sin(t * 2.1 + 1));   // stands in for a voice level
+    // Real loudness when the page can give it (Noah's voice while he speaks, the mic while he listens); otherwise a stand-in.
+    let real = null;
+    try {
+      if (name === 'speaking') real = window.noahSpeechLevel ? window.noahSpeechLevel() : null;
+      else if (name === 'listening') { const m = window.noahMicLevel ? window.noahMicLevel() : null; real = m === null ? null : Math.min(1, m * 2); }
+    } catch { /* stand-in pulse */ }
+    if (real !== null) voice += (real - voice) * 0.6; else voice *= 0.85;
+    const level = real !== null ? voice : cur.motion * (0.5 + 0.5 * Math.sin(t * 7.3) * Math.sin(t * 2.1 + 1));
     orb.scale.setScalar(1 + cur.pulse * Math.sin(t * 2.2) + level * 0.07);
     orb.rotation.y += dt * 0.09 * cur.speed;
     orb.rotation.x = 0.12 * Math.sin(t * 0.2);
