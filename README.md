@@ -181,6 +181,15 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   and Off; Off brings back the plain page and stops drawing, which frees the graphics
   card. It uses a local copy of three.js (in `public/vendor/three`), so it works
   offline.
+- **Pictures and voice, a few safeguards**:
+  - Words written inside a picture (a sign, a screenshot, a web image) are read, never
+    obeyed: every prompt that shows Noah a picture says so.
+  - "One look first": before a long job on a picture you attached (a 3D model, a
+    restyle) he takes one quick look, says what it is with one detail as proof, and
+    stops straight away if it is blank or too blurry to use.
+  - If his own voice leaks back into the microphone while he is talking, the page
+    notices the text is a copy of what he just said and ignores it ("stop" always
+    gets through).
 
 ## Architecture
 
@@ -209,6 +218,7 @@ graph TD
 
 ```
 public/            chat UI (static HTML/JS); orb.js draws the background orb,
+                   echoguard.js spots Noah's own voice in the mic,
                    vendor/three is the local three.js it uses
 server.ts          main server — routing, Ollama calls, all the pipelines
 speech/            local Whisper (STT) + Kokoro (TTS) service
@@ -220,6 +230,7 @@ research.ts        Deep research reports — plan, search, read pages, write, sa
 songs.ts           "What song is this?" — picks the service (Shazam helper, then AudD) and words the answer
 song/identify.py   The Shazam helper: names one audio file with ShazamIO (runs in song/venv)
 preflight.ts       Preflight checklist for the running Noah (npm run preflight)
+imageLook.ts       Rules for pictures: words inside them aren't instructions, and "one look first"
 ollama.ts          Standalone Ollama caller shared by agent.ts and server.ts
 search.ts          Standalone web search (SearXNG) shared by agent.ts and server.ts
 fusion-bridge/      Fusion 360 add-in (NoahFusionBridge) — executes CAD code

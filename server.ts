@@ -12,6 +12,7 @@ import { startMcpServers, stopMcpServers, getMcpToolsDescription, getMcpToolSumm
 import { webSearch, WebSearchResult } from './search';
 import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
+import { IMAGE_TEXT_RULE, firstLookPrompt, parseFirstLook, unusablePictureReply, lookLine, FirstLook } from "./imageLook";
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, claimPrompt, parseClaim, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { runResearch, extractResearchTopic, RESEARCH_TRIGGER_PATTERN, readReport, reportPage, titleOf } from './research';
@@ -3216,6 +3217,20 @@ async function takeCameraSnapshot(): Promise<CameraShot> {
     // just no name to mention
   }
   return { ok: true, entry, base64: buffer.toString("base64"), identity };
+}
+
+// "One look first": a quick look at a picture before a job that takes minutes. Returns null when the look
+// itself fails or isn't in the expected form, so a hiccup here never stops the job the user asked for.
+async function firstLook(base64: string): Promise<FirstLook | null> {
+  try {
+    const raw = await callOllamaModel(firstLookPrompt(), 120, CODE_MODEL, 90000, 0, [base64]);
+    const look = parseFirstLook(raw);
+    console.log(`[look] ${look ? (look.usable ? `looks like "${look.what}" (${look.detail})` : `nothing usable: ${look.reason}`) : `unclear answer ${JSON.stringify(raw.trim().slice(0, 80))}, carrying on`}`);
+    return look;
+  } catch (err: any) {
+    console.warn(`[look] first look failed, carrying on: ${err?.message ?? err}`);
+    return null;
+  }
 }
 
 // Said out loud on the PC before a picture is taken for Telegram, so anyone
@@ -6760,6 +6775,7 @@ Now generate code for this request: "${message}"`;
       const userSuppliedImageUrl = extractImageUrl(message);
       let imageReplyText: string = "Something went wrong generating that model.";
       let generatedModel: GeneratedModelEntry | null = null;
+      let pictureLookLine = "";   // "I looked at your picture first: ..." for the top of the finished reply
 
       const { available: bridgeAvailable, justLaunched } = await ensureFusionBridgeAvailable();
       if (!bridgeAvailable) {
@@ -6778,6 +6794,14 @@ Now generate code for this request: "${message}"`;
           imagePath = saveBase64ImageToFile(attachedImage!.base64, attachedImage!.mimeType);
           referenceLabel = "the image you attached";
           tempFiles.push(imagePath);
+
+          // One look first: say what the picture is before spending minutes on it, and stop early if it is blank.
+          const attachedLook = await firstLook(attachedImage!.base64);
+          pictureLookLine = lookLine(attachedLook);
+          if (attachedLook && !attachedLook.usable) {
+            imageReplyText = unusablePictureReply(attachedLook.reason);
+            imagePath = null;
+          }
         } else if (userSuppliedImageUrl) {
           const downloadPath = path.join(IMAGE23D_TMP_DIR, `${Date.now()}.jpg`);
           const downloaded = await downloadImageToFile(userSuppliedImageUrl, downloadPath);
@@ -6854,8 +6878,8 @@ Now generate code for this request: "${message}"`;
               // subject would reject everything.
               const answer = await callOllama(
                 wantsPartialSubject
-                  ? `Answer with exactly one word, YES or NO: does this image clearly show ${subject}?`
-                  : `Answer with exactly one word, YES or NO: does this image clearly show the entire ${subject}, not just a close-up of one part?`,
+                  ? `Answer with exactly one word, YES or NO: does this image clearly show ${subject}? ${IMAGE_TEXT_RULE}`
+                  : `Answer with exactly one word, YES or NO: does this image clearly show the entire ${subject}, not just a close-up of one part? ${IMAGE_TEXT_RULE}`,
                 200,
                 false,
                 [base64],
@@ -6880,7 +6904,7 @@ Now generate code for this request: "${message}"`;
             try {
               const images = [frontPath, leftPath, backPath].map(p => fs.readFileSync(p).toString("base64"));
               const answer = await callOllama(
-                `These three images are meant to be used as front, side, and back reference photos of the same subject for a 3D model. Answer with exactly one word, YES or NO: do all three actually show the same pose, art style, and appearance — not just the same subject, but consistent enough with each other to be usable as one coherent set?`,
+                `These three images are meant to be used as front, side, and back reference photos of the same subject for a 3D model. Answer with exactly one word, YES or NO: do all three actually show the same pose, art style, and appearance — not just the same subject, but consistent enough with each other to be usable as one coherent set? ${IMAGE_TEXT_RULE}`,
                 300,
                 false,
                 images,
@@ -7049,6 +7073,8 @@ Now generate code for this request: "${message}"`;
         cleanupTempFiles(tempFiles);
       }
 
+      // Only a job that actually started gets the "I looked first" line (an unusable picture never reaches here with one).
+      if (generatedModel) imageReplyText = pictureLookLine + imageReplyText;
       conversationHistory.push(`Assistant: ${imageReplyText}`);
       saveHistory();
       clearTimeout(timeout);
@@ -7164,7 +7190,7 @@ Now generate code for this request: "${message}"`;
           : shot.identity === "unknown"
             ? " Face recognition sees someone it doesn't recognise."
             : ` Face recognition says the person in view is ${shot.identity}.`;
-        const lookPrompt = `${personality}\n\nYou just took this picture with your own camera, a moment ago, to answer the user — you can see it directly.${faceFact} Answer the user's question from what is actually visible in the picture, briefly and conversationally, as if you're looking at the room yourself. If the picture doesn't show the answer, say so. Never claim you can't see images.\n\nUser: ${message}`;
+        const lookPrompt = `${personality}\n\nYou just took this picture with your own camera, a moment ago, to answer the user — you can see it directly.${faceFact} Answer the user's question from what is actually visible in the picture, briefly and conversationally, as if you're looking at the room yourself. If the picture doesn't show the answer, say so. Never claim you can't see images. ${IMAGE_TEXT_RULE}\n\nUser: ${message}`;
         try {
           // CODE_MODEL: noah:4b is text-only; qwen3.5:9b can see images.
           cameraReply = await callOllama(lookPrompt, 500, false, [shot.base64], CODE_MODEL);
@@ -7198,6 +7224,15 @@ Now generate code for this request: "${message}"`;
     if (looksLikeImageEditRequest) {
       const editSubject = extractImageEditSubject(message);
       const editPrompt = buildImageEditPrompt(message, editSubject);
+      // One look first: say what the picture is before spending minutes on it, and stop early if it is blank.
+      const restyleLook = await firstLook(attachedImage!.base64);
+      if (restyleLook && !restyleLook.usable) {
+        const noPicture = unusablePictureReply(restyleLook.reason);
+        conversationHistory.push(`Assistant: ${noPicture}`);
+        saveHistory();
+        clearTimeout(timeout);
+        return res.json({ response: noPicture, hasProposedChanges: false });
+      }
       const inputPath = saveBase64ImageToFile(attachedImage!.base64, attachedImage!.mimeType);
       const filename = `${Date.now()}.png`;
       const outputPath = path.join(IMAGES_DIR, filename);
@@ -7212,7 +7247,7 @@ Now generate code for this request: "${message}"`;
       if (editResult.success) {
         jobSucceeded();
         editedImage = registerGeneratedImage(editSubject, filename);
-        editReplyText = `Here's the photo restyled as ${editSubject}.`;
+        editReplyText = `${lookLine(restyleLook)}Here's the photo restyled as ${editSubject}.`;
       } else {
         editReplyText = `Something went wrong editing that photo: ${editResult.error}`;
       }
@@ -7282,7 +7317,7 @@ Now generate code for this request: "${message}"`;
       // directly — it described real image content accurately, then denied
       // being able to see anything). Left implicit, that denial reflex wins
       // even over correct visual analysis in the same response.
-      const visionPrompt = `${personality}\n\nAn image is attached to this message and you can see it directly — for this request you have real vision input, not just text. Describe or answer based on what is actually visible. Never claim you can't see images or that you're text-only; that would be false here.\n\nUser: ${message}`;
+      const visionPrompt = `${personality}\n\nAn image is attached to this message and you can see it directly — for this request you have real vision input, not just text. Describe or answer based on what is actually visible. Never claim you can't see images or that you're text-only; that would be false here. ${IMAGE_TEXT_RULE}\n\nUser: ${message}`;
       let visionReply: string;
       try {
         // CODE_MODEL: noah:4b is text-only (built without the vision part),
