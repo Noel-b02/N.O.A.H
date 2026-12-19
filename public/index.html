@@ -2627,7 +2627,13 @@
       };
     }
 
+    // The orb pulses with the mic while Noah listens (0..1, or null if the mic isn't being read right now).
+    let micLevelNow = 0, micLevelAt = 0;
+    window.noahMicLevel = () => (performance.now() - micLevelAt < 500 ? micLevelNow : null);
+
     function updateMicVisualizer(rms) {
+      micLevelNow = Math.min(1, rms / 60);
+      micLevelAt = performance.now();
       const el = document.getElementById('mic-visualizer');
       if (!el) return;
       const level = Math.min(1, rms / 60);
@@ -2814,11 +2820,37 @@
       }
     }
 
+    // How loud each moment of the sentence being spoken is, worked out from the same audio file (no change to how it
+    // is played or which speaker it goes to), so the orb can pulse with Noah's real voice. 0..1 per 40 ms, or null.
+    let speechEnvelope = null;
+    window.noahSpeechLevel = () => {
+      const e = speechEnvelope;
+      if (!e || currentAudio !== e.audio || e.audio.paused || e.audio.ended) return null;
+      return e.levels[Math.min(Math.floor(e.audio.currentTime / e.stepSec), e.levels.length - 1)] ?? 0;
+    };
+    async function buildSpeechEnvelope(url, audio) {
+      try {
+        const bytes = await (await fetch(url)).arrayBuffer();
+        const decoded = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(bytes);
+        const data = decoded.getChannelData(0);
+        const step = Math.max(1, Math.floor(decoded.sampleRate * 0.04));
+        const levels = [];
+        for (let i = 0; i < data.length; i += step) {
+          let sum = 0, n = 0;
+          for (let j = i; j < Math.min(i + step, data.length); j++) { sum += data[j] * data[j]; n++; }
+          levels.push(Math.sqrt(sum / Math.max(1, n)));
+        }
+        const peak = levels.reduce((a, b) => Math.max(a, b), 0.001);
+        if (currentAudio === audio) speechEnvelope = { audio, stepSec: step / decoded.sampleRate, levels: levels.map(l => Math.min(1, l / peak)) };
+      } catch { /* no envelope: the orb falls back to its stand-in pulse */ }
+    }
+
     function playAudioUrl(url) {
       return new Promise((resolve) => {
         if (currentAudio) currentAudio.pause();
         const audio = new Audio(url);
         currentAudio = audio;
+        buildSpeechEnvelope(url, audio);
         audio.addEventListener('ended', () => { URL.revokeObjectURL(url); resolve(); });
         // Route to the speaker chosen in Settings before starting playback.
         // If Noah was interrupted while the output was being set (interruptSpeech
@@ -3172,7 +3204,17 @@
         recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
         const stopped = new Promise((resolve) => { recorder.onstop = resolve; });
         recorder.start();
-        await new Promise((resolve) => setTimeout(resolve, SONG_CLIP_MS));
+        // Count down the seconds left on the status line, so it is clear how long to hold the music near the mic.
+        const listenUntil = Date.now() + SONG_CLIP_MS;
+        await new Promise((resolve) => {
+          const tick = () => {
+            const left = Math.ceil((listenUntil - Date.now()) / 1000);
+            if (left <= 0) return resolve();
+            setSystemText(statusId, `LISTENING FOR A SONG... ${left}`);
+            setTimeout(tick, 250);
+          };
+          tick();
+        });
         recorder.stop();
         await stopped;
         stream.getTracks().forEach(track => track.stop());
@@ -3346,6 +3388,12 @@
       if (!el) return;
       el.innerHTML = linkify(text).replace(/\n/g, '<br>');
       chatMessages.scrollTop = chatMessages.scrollHeight;
+    }
+
+    // For the one-line system messages (no .msg-text): change what the line says.
+    function setSystemText(id, text) {
+      const p = document.getElementById(id)?.querySelector('p:last-of-type');
+      if (p && p.textContent !== text) p.textContent = text;
     }
 
     function removeMessage(id) {
