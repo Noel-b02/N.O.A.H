@@ -171,6 +171,18 @@ export function summaryLine(results: Check[]): string {
   return `${n("pass")} passed, ${n("fail")} failed, ${n("warn")} warning${n("warn") === 1 ? "" : "s"}${n("skip") ? `, ${n("skip")} skipped` : ""}`;
 }
 
+// The speech service needs about a minute after Noah starts to load its models, so a startup check
+// that finds it missing is usually early, not broken. Check once more before saying anything.
+export const SPEECH_RECHECK_MS = 60_000;
+export const speechStillLoading = (results: Check[]) => results.some(r => r.id === "speech" && r.status === "fail");
+
+export async function startupResults(run: (source: string) => Promise<Check[]>, wait: (ms: number) => Promise<void>, recheckMs: number = SPEECH_RECHECK_MS): Promise<Check[]> {
+  const first = await run("startup");
+  if (!speechStillLoading(first)) return first;
+  await wait(recheckMs);
+  return run("startup recheck");
+}
+
 const sentence = (s: string) => s.replace(/[.!?]+$/, "");
 
 // The one message Noah shows after starting: null when there's nothing to say.
