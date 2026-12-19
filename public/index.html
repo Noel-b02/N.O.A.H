@@ -1959,6 +1959,9 @@
           speakReply(data.proactiveGreeting);
         }
 
+        // The startup check found something wrong: said once, in the chat, not spoken.
+        if (data.startupNotice) appendMessage('system', data.startupNotice);
+
         // Agent mode's live status rides this same poll — no dedicated push
         // channel exists, and this fires every 3s regardless of whether a
         // run is active.

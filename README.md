@@ -146,6 +146,14 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   address is checked against private ranges (so a site can't point at this PC or
   your home network), redirects are re-checked, and size and time are limited.
   Like a 3D model, it holds the chat while it works.
+- **Preflight check**: `npm run preflight` prints a checklist for the Noah that is
+  running now: server, chat page, private files, Ollama and its models, web
+  search, speech, camera, and whether he can save data. It only looks (it never
+  sends a chat message), so it is safe to run while you're using him. A few
+  seconds after he starts he runs it himself, adds the result to
+  `logs/preflight.log`, and says so once in the chat if something is wrong.
+  Things you've switched off on purpose (speech, camera) aren't counted as
+  problems. `npm run check` is the separate offline test of the code.
 
 ## Architecture
 
@@ -181,6 +189,7 @@ telegram.ts        Telegram bot bridge — long-polling, no public exposure
 mcp.ts             MCP client — connects to configured tool servers (optional)
 agent.ts           Agent mode — adaptive multi-step goal execution
 research.ts        Deep research reports — plan, search, read pages, write, save
+preflight.ts       Preflight checklist for the running Noah (npm run preflight)
 ollama.ts          Standalone Ollama caller shared by agent.ts and server.ts
 search.ts          Standalone web search (SearXNG) shared by agent.ts and server.ts
 fusion-bridge/      Fusion 360 add-in (NoahFusionBridge) — executes CAD code
