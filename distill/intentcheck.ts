@@ -132,6 +132,19 @@ const CASES: C[] = [
   { m: "plan a 5-day trip to Japan on a budget", want: "BIG" },
   { m: "what's 17% of 2,340 plus 20% VAT?", want: "BIG" },
   { m: "yes please", want: "BIG", prev: "Want me to save that list to a file called snacks.txt?" },
+  // RESEARCH
+  { m: "do a deep research report on heat pumps", want: "RESEARCH" },
+  { m: "write me a detailed report about the history of the bicycle", want: "RESEARCH" },
+  { m: "can you do some in-depth research on the best 3D printers and write it up", want: "RESEARCH" },
+  { m: "I need a proper research report on sleep and memory", want: "RESEARCH" },
+  { m: "research electric car batteries thoroughly", want: "RESEARCH" },
+  { m: "give me a full briefing on the housing market in Belfast", want: "RESEARCH" },
+  { m: "do some research on solar panels for me", want: "RESEARCH" },
+  { m: "what are heat pumps?", want: "CHAT" },
+  { m: "who won the Grand National this year?", want: "SEARCH" },
+  { m: "I did some research on my own about this yesterday", want: "CHAT" },
+  { m: "what did the report say?", want: "CHAT", prev: "Here's your report on heat pumps. It is saved on your PC." },
+  { m: "is the search working?", want: "STATUS" },
   // CHAT
   { m: "hey Noah, how's it going?", want: "CHAT" },
   { m: "I'm really tired today, long shift.", want: "CHAT" },
@@ -151,11 +164,12 @@ const CASES: C[] = [
 ];
 
 // The keyword lists as they are in server.ts, tried in the same order.
-const src = fs.readFileSync(`${__dirname}/../server.ts`, "utf8");
+const src = fs.readFileSync(`${__dirname}/../server.ts`, "utf8") + fs.readFileSync(`${__dirname}/../research.ts`, "utf8");
 const pattern = (name: string) => eval(src.match(new RegExp(`const ${name} = (/.*/[a-z]*);`))![1]) as RegExp;
 const KEYWORDS: [Intent, RegExp[]][] = [
   ["FACES", [pattern("FACE_LIST_PATTERN"), /\b(scan|remember|learn|forget|delete|enrol+)\b.{0,25}\bface\b|samples of me/i]],
   ["VOICES", [pattern("VOICE_TEACH_PATTERN"), pattern("VOICE_QUESTION_PATTERN"), /\b(?:forget|delete|remove|erase)\b.{0,20}\bvoice\b/i]],
+  ["RESEARCH", [pattern("RESEARCH_TRIGGER_PATTERN")]],
   ["RECALL", [pattern("RECALL_TRIGGER_PATTERN")]],
   ["STATUS", [pattern("STATUS_TRIGGER_PATTERN")]],
   ["CAMERA", [pattern("VISION_STATUS_TRIGGER_PATTERN"), pattern("SNAPSHOT_TRIGGER_PATTERN"), pattern("CAMERA_LOOK_PATTERN")]],

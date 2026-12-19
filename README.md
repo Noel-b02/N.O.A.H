@@ -141,6 +141,17 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   what it actually finds, until it has an answer or hits its step limit.
   Runs to completion unsupervised once started (this app has no way to
   interrupt a request mid-flight), so review the preview first.
+- **Deep research reports**: say "do a deep research report on heat pumps"
+  (in chat, by voice or on Telegram) and Noah spends about ten minutes on it:
+  he plans a handful of sub-questions, searches for each, opens the pages that
+  turn up, takes notes on every one, and writes a report that cites them. The
+  report is saved in `reports/` (kept off GitHub) and opens from a button under
+  his reply. It says plainly when a page couldn't be read or the sources
+  disagree, and the numbered source list is added by code, so a source can't be
+  made up. Pages are fetched by Noah's own server, public websites only: the
+  address is checked against private ranges (so a site can't point at this PC or
+  your home network), redirects are re-checked, and size and time are limited.
+  Like a 3D model, it holds the chat while it works.
 
 ## Architecture
 
@@ -180,6 +191,7 @@ vision/            local camera + facial recognition service (off by default)
 telegram.ts        Telegram bot bridge — long-polling, no public exposure
 mcp.ts             MCP client — connects to configured tool servers (optional)
 agent.ts           Agent mode — adaptive multi-step goal execution
+research.ts        Deep research reports — plan, search, read pages, write, save
 ollama.ts          Standalone Ollama caller shared by agent.ts and server.ts
 search.ts          Standalone web search (SearXNG) shared by agent.ts and server.ts
 fusion-bridge/      Fusion 360 add-in (NoahFusionBridge) — executes CAD code

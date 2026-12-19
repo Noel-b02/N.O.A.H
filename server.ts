@@ -13,6 +13,7 @@ import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, claimPrompt, parseClaim, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
+import { runResearch, extractResearchTopic, RESEARCH_TRIGGER_PATTERN, readReport, reportPage, titleOf } from './research';
 import { agentModeNote, dropStrayGenerationOffer, repeatsPrevious, lastAssistantLine, notAgainNote, NOTHING_NEW_REPLY,
   isSearchPromise, withoutSearchPromises, ALREADY_SEARCHED_NOTE, searchFallbackReply, isSearchProgressQuestion, searchProgressReply,
   claimSentences, claimBacked, withoutFalseClaim, ClaimKind, Ran } from './chatReplies';
@@ -130,6 +131,8 @@ const MAX_UNSAVED_MODELS = 20;
 // posture as this codebase's mesh scripts being separate small files
 // instead of one generalized script.
 const IMAGES_DIR = path.join(__dirname, "public", "generated-images");
+// Deep research reports (markdown), written by research.ts and shown at /reports/<name>.
+const REPORTS_DIR = path.join(__dirname, "reports");
 const IMAGES_INDEX_FILE = path.join(IMAGES_DIR, ".index.json");
 const MAX_UNSAVED_IMAGES = 30;
 
@@ -4423,6 +4426,14 @@ app.get('/api/job-status', (_, res) => {
   res.json({ status: runningJob ? jobStatusReply(runningJob) : null });
 });
 
+// A saved research report as a page. The text is escaped by reportPage and the page runs no scripts.
+app.get('/reports/:name', (req, res) => {
+  const markdown = readReport(REPORTS_DIR, req.params.name);
+  if (markdown === null) return res.status(404).type("text/plain").send("No report with that name.");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
+  res.type("html").send(reportPage(markdown, titleOf(markdown, req.params.name)));
+});
+
 app.get('/api/hud-metrics', async (_, res) => {
   const [ollamaHealthy, searxngHealthy, speechHealthy, fusionHealthy] = await Promise.all([
     isServiceHealthy(OLLAMA_URL.replace(/\/api\/generate$/, "/api/version")),
@@ -6214,6 +6225,9 @@ app.post('/api/chat', async (req, res) => {
 
   const looksLikeSearchQuery = !wantsModification && !isRecallQuery && !isStickyRecallFollowup && !looksLikeStatusQuery && !looksLikeVisionStatusQuery && !looksLikeHardwareQuery && !looksLikeModelRecommendQuery && !looksLikeHeadlinesQuery && !looksLikeWeatherQuery && intentSays("SEARCH", SEARCH_TRIGGER_PATTERN.test(message));
 
+  // "Do a deep research report on X": about ten minutes of reading, so it needs the keywords as well as the label.
+  const looksLikeResearchRequest = !hasAttachedImage && !wantsModification && intentAllows(["RESEARCH"], RESEARCH_TRIGGER_PATTERN.test(message));
+
   // A follow-up on an already-answered search or headlines request (e.g.
   // "give me the link to the sites you used", "which one said that") —
   // needs the same results (with real URLs) rather than the model
@@ -6699,6 +6713,57 @@ app.post('/api/chat', async (req, res) => {
       console.log(`[stream] ${selectedModel}: first text ${firstTextAt ? ((firstTextAt - startedAt) / 1000).toFixed(2) + "s" : "never (tag)"}, done ${((Date.now() - startedAt) / 1000).toFixed(2)}s` +
         ` | load ${secs(stats?.load_duration)}s, prompt ${stats?.prompt_eval_count ?? "?"} tok in ${secs(stats?.prompt_eval_duration)}s, answer ${stats?.eval_count ?? "?"} tok in ${secs(stats?.eval_duration)}s`);
       return full;
+    }
+
+    // A deep research report (research.ts): plan, search, read the pages, write it up. It holds the
+    // chat for about ten minutes like a 3D model does, and questions asked meanwhile get jobStatusReply.
+    if (looksLikeResearchRequest) {
+      const topic = extractResearchTopic(message);
+      if (!topic) {
+        const ask = "What should the research report be about? Ask me again with the topic in it, like \"do a deep research report on heat pumps\" — it takes about ten minutes.";
+        conversationHistory.push(`Assistant${channelTag}: ${ask}`);
+        saveHistory();
+        clearTimeout(timeout);
+        return res.json({ response: ask, hasProposedChanges: false });
+      }
+      startJob(res, "research report", `a research report on "${topic}"`);
+      // Telegram waits for one reply with no progress lines, so send the headers now or its fetch gives up after five minutes.
+      if (!canStream) { res.status(200); res.setHeader("Content-Type", "application/json; charset=utf-8"); res.flushHeaders(); }
+      const finish = (body: Record<string, unknown>) => (res.headersSent && !streamStarted) ? (res.end(JSON.stringify(body)), res) : res.json(body);
+      const onStep = (step: string) => {
+        jobStep(step);
+        if (canStream) streamWrite({ type: "reset", status: `Researching "${topic}" — ${step}...` });
+      };
+      onStep("planning the research");
+
+      let research: Awaited<ReturnType<typeof runResearch>>;
+      try {
+        research = await runResearch(topic, { reportsDir: REPORTS_DIR, onStep });
+      } catch (err: any) {
+        console.error("[research] failed:", err);
+        research = { ok: false, reason: err.message, stats: { questions: 0, pagesTried: 0, pagesRead: 0, snippets: 0 } };
+      }
+
+      let researchReply: string;
+      if (research.ok) {
+        jobSucceeded();
+        const pages = research.stats.pagesRead;
+        researchReply = channel === "telegram"
+          ? `Your research report on ${topic} is done — I read ${pages} page${pages === 1 ? "" : "s"}. The short answer: ${research.shortAnswer} The full report is saved on your PC as reports/${research.name}.md.`
+          : `Your research report on ${topic} is done — I read ${pages} page${pages === 1 ? "" : "s"}. The short answer: ${research.shortAnswer} The full report, with its sources, is behind the button.`;
+      } else {
+        researchReply = `I couldn't finish the research report on "${topic}": ${research.reason}`;
+      }
+      console.log(`[research] ${research.ok ? `done: reports/${research.name}.md` : `gave up: ${research.reason}`} (${JSON.stringify(research.stats)})`);
+
+      conversationHistory.push(`Assistant${channelTag}: ${researchReply}`);
+      saveHistory();
+      clearTimeout(timeout);
+      return finish({
+        response: researchReply,
+        hasProposedChanges: false,
+        ...(research.ok ? { reportUrl: `/reports/${research.name}`, reportTitle: research.title } : {})
+      });
     }
 
     // Model comparison is checked before every other early-return
