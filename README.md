@@ -152,6 +152,23 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   address is checked against private ranges (so a site can't point at this PC or
   your home network), redirects are re-checked, and size and time are limited.
   Like a 3D model, it holds the chat while it works.
+- **"What song is this?"**: ask by typing, voice or Telegram. On the web page
+  Noah listens through the microphone for about twelve seconds (with the
+  microphone's noise filters off, since they would remove the music) and names
+  the song; on Telegram he asks for a voice note of the music, or you can send a
+  music clip as a file. This is the one feature that sends audio off your PC:
+  only after you ask, only the short clip, nothing stored. It tries two
+  services in order. First [ShazamIO](https://github.com/shazamio/ShazamIO), free
+  with no account, but it talks to Shazam's app endpoint without permission, so
+  it can stop working whenever Shazam changes something. Second
+  [AudD](https://audd.io), the official way, if you add a key to `.env` as
+  `AUDD_API_TOKEN` (AudD asks for an account with a trial or subscription); it
+  is used when the Shazam helper isn't installed or breaks. To install the Shazam
+  helper (needs Python 3.12; this makes its own small environment in
+  `song/venv`):
+  `python -m venv song\venv` then
+  `song\venv\Scripts\python.exe -m pip install shazamio`.
+  With neither set up he tells you how.
 - **Preflight check**: `npm run preflight` prints a checklist for the Noah that is
   running now: server, chat page, private files, Ollama and its models, web
   search, speech, camera, and whether he can save data. It only looks (it never
@@ -200,6 +217,8 @@ telegram.ts        Telegram bot bridge — long-polling, no public exposure
 mcp.ts             MCP client — connects to configured tool servers (optional)
 agent.ts           Agent mode — adaptive multi-step goal execution
 research.ts        Deep research reports — plan, search, read pages, write, save
+songs.ts           "What song is this?" — picks the service (Shazam helper, then AudD) and words the answer
+song/identify.py   The Shazam helper: names one audio file with ShazamIO (runs in song/venv)
 preflight.ts       Preflight checklist for the running Noah (npm run preflight)
 ollama.ts          Standalone Ollama caller shared by agent.ts and server.ts
 search.ts          Standalone web search (SearXNG) shared by agent.ts and server.ts

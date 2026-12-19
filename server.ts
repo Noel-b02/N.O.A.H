@@ -14,6 +14,7 @@ import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, claimPrompt, parseClaim, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
 import { runResearch, extractResearchTopic, RESEARCH_TRIGGER_PATTERN, readReport, reportPage, titleOf } from './research';
+import { SONG_TRIGGER_PATTERN, SONG_LISTEN_REPLY, SONG_TELEGRAM_REPLY, identifySong, shazamHelper, songServiceReady, songReply } from './songs';
 import { runPreflight, startupNotice, logText, appendLog, summaryLine, problemsOf, PreflightConfig } from './preflight';
 import { agentModeNote, dropStrayGenerationOffer, repeatsPrevious, lastAssistantLine, notAgainNote, NOTHING_NEW_REPLY,
   isSearchPromise, withoutSearchPromises, ALREADY_SEARCHED_NOTE, searchFallbackReply, isSearchProgressQuestion, searchProgressReply,
@@ -4945,6 +4946,23 @@ app.post('/api/transcribe', express.raw({ type: '*/*', limit: '25mb' }), async (
   }
 });
 
+// API: "what song is this?" — a short recording (the page's raw microphone clip as WAV, or a Telegram
+// voice note) goes to the Shazam helper, or AudD if that isn't there or breaks (songs.ts). Nothing is saved; the answer goes into the conversation so
+// follow-ups ("who else sings that?") work.
+app.post('/api/song', express.raw({ type: '*/*', limit: '12mb' }), async (req, res) => {
+  if (!req.body || req.body.length === 0) {
+    return res.status(400).json({ error: "No audio data received." });
+  }
+  const tag = req.headers['x-noah-source'] === 'telegram' ? " (Telegram)" : "";
+  const mime = String(req.headers['content-type'] || 'audio/wav').split(';')[0];
+  const outcome = await identifySong(req.body, mime, { token: process.env.AUDD_API_TOKEN, shazam: shazamHelper() });
+  const response = songReply(outcome);
+  console.log(`[song] ${req.body.length} bytes of ${mime}: ${outcome.ok ? `matched "${outcome.song.title}" via ${outcome.via}` : `no result (${outcome.kind}${outcome.detail ? `: ${outcome.detail}` : ""})`}`);
+  conversationHistory.push(`Assistant${tag}: ${response}`);
+  saveHistory();
+  res.json({ response, ...(outcome.ok ? { song: outcome.song } : {}) });
+});
+
 // API: Text-to-speech — forwards text to the local Piper service and streams
 // back the resulting WAV audio.
 app.post('/api/speak', async (req, res) => {
@@ -6272,6 +6290,10 @@ app.post('/api/chat', async (req, res) => {
   // "Do a deep research report on X": about ten minutes of reading, so it needs the keywords as well as the label.
   const looksLikeResearchRequest = !hasAttachedImage && !wantsModification && intentAllows(["RESEARCH"], RESEARCH_TRIGGER_PATTERN.test(message));
 
+  // "What song is this?": the page records a few seconds (or Telegram is asked for a voice note) and
+  // /api/song sends the clip to AudD. Only with a key the owner added; otherwise Noah says how.
+  const looksLikeSongRequest = !hasAttachedImage && !wantsModification && !looksLikeResearchRequest && intentAllows(["SONG"], SONG_TRIGGER_PATTERN.test(message));
+
   // A follow-up on an already-answered search or headlines request (e.g.
   // "give me the link to the sites you used", "which one said that") —
   // needs the same results (with real URLs) rather than the model
@@ -6757,6 +6779,20 @@ app.post('/api/chat', async (req, res) => {
       console.log(`[stream] ${selectedModel}: first text ${firstTextAt ? ((firstTextAt - startedAt) / 1000).toFixed(2) + "s" : "never (tag)"}, done ${((Date.now() - startedAt) / 1000).toFixed(2)}s` +
         ` | load ${secs(stats?.load_duration)}s, prompt ${stats?.prompt_eval_count ?? "?"} tok in ${secs(stats?.prompt_eval_duration)}s, answer ${stats?.eval_count ?? "?"} tok in ${secs(stats?.eval_duration)}s`);
       return full;
+    }
+
+    // "What song is this?" (songs.ts). The recording itself arrives later at /api/song.
+    if (looksLikeSongRequest) {
+      const hasKey = songServiceReady(process.env.AUDD_API_TOKEN, shazamHelper());
+      const songAsk = !hasKey ? songReply({ ok: false, kind: "no-key", detail: "" }) : channel === "telegram" ? SONG_TELEGRAM_REPLY : SONG_LISTEN_REPLY;
+      conversationHistory.push(`Assistant${channelTag}: ${songAsk}`);
+      saveHistory();
+      clearTimeout(timeout);
+      return res.json({
+        response: songAsk,
+        hasProposedChanges: false,
+        ...(hasKey ? (channel === "telegram" ? { awaitSong: true } : { listenForSong: true }) : {})
+      });
     }
 
     // A deep research report (research.ts): plan, search, read the pages, write it up. It holds the
