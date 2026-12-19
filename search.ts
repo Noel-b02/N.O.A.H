@@ -9,6 +9,8 @@
 // leaf modules server.ts imports from, never the reverse.
 
 // The container listens on 127.0.0.1 only, so don't try ::1 first.
+import { whileBusy } from "./activity";
+
 const SEARXNG_URL = (process.env.SEARXNG_URL ?? "http://localhost:8888").replace("//localhost", "//127.0.0.1");
 
 export interface WebSearchResult {
@@ -23,9 +25,16 @@ function stripHtmlTags(text: string): string {
   return text.replace(/<\/?[^>]+>/g, "");
 }
 
-export async function webSearch(
+export function webSearch(
   query: string,
   options: { categories?: string; timeRange?: string } = {}
+): Promise<WebSearchResult[]> {
+  return whileBusy(() => searchNow(query, options));
+}
+
+async function searchNow(
+  query: string,
+  options: { categories?: string; timeRange?: string }
 ): Promise<WebSearchResult[]> {
   try {
     let url = `${SEARXNG_URL}/search?q=${encodeURIComponent(query)}&format=json`;

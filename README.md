@@ -171,6 +171,16 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   `logs/preflight.log`, and says so once in the chat if something is wrong.
   Things you've switched off on purpose (speech, camera) aren't counted as
   problems. `npm run check` is the separate offline test of the code.
+- **Background orb**: a glowing wireframe orb fills the middle of the page, with the
+  system readouts and a "run check" button in a panel on its left and the chat in a
+  panel on its right. The orb and the panels' borders and labels change colour with
+  what Noah is doing: blue when idle, green while he listens, amber while he thinks,
+  light blue while he speaks, gold while a tool or service runs (web search, a tool
+  call, agent mode, picture or 3D generation) and red on an alert. When a side panel
+  is open the layout shrinks to fit (the left panel goes first). Settings has On, Dim
+  and Off; Off brings back the plain page and stops drawing, which frees the graphics
+  card. It uses a local copy of three.js (in `public/vendor/three`), so it works
+  offline.
 
 ## Architecture
 
@@ -198,7 +208,8 @@ graph TD
 ```
 
 ```
-public/            chat UI (static HTML/JS)
+public/            chat UI (static HTML/JS); orb.js draws the background orb,
+                   vendor/three is the local three.js it uses
 server.ts          main server — routing, Ollama calls, all the pipelines
 speech/            local Whisper (STT) + Kokoro (TTS) service
 vision/            local camera + facial recognition service (off by default)
