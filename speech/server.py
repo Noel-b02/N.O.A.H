@@ -232,6 +232,40 @@ async def transcribe(file: UploadFile = File(...)):
         os.remove(tmp_path)
 
 
+# Wake word ("Noah"): the page sends a short burst of speech it heard in the room and asks what the words
+# were. This is only for spotting the name, so it is the cheap version: one pass, no voiceprint, nothing
+# remembered, and the audio is deleted as soon as it has been read. A burst that does contain the name is
+# sent again through /transcribe, which does the careful pass and the usual voice recognition.
+WAKE_MAX_SECONDS = 10.0
+WAKE_LANGUAGE = os.environ.get("WAKE_LANGUAGE", "en") or None
+
+
+@app.post("/wake")
+async def wake(file: UploadFile = File(...)):
+    audio_bytes = await file.read()
+    if len(audio_bytes) < 1000 or len(audio_bytes) > 2_000_000:
+        return {"text": ""}
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(audio_bytes)
+        tmp_path = tmp.name
+    try:
+        audio = decode_audio(tmp_path, sampling_rate=SAMPLE_RATE)
+        audio = audio[: int(WAKE_MAX_SECONDS * SAMPLE_RATE)]
+        if _voiced_seconds(audio) < 0.2:
+            return {"text": ""}
+        segments, _info = whisper_model.transcribe(
+            audio, beam_size=1, language=WAKE_LANGUAGE, vad_filter=True,
+            condition_on_previous_text=False, without_timestamps=True,
+        )
+        return {"text": " ".join(s.text.strip() for s in segments).strip()}
+    except Exception as e:
+        print(f"[speech] Wake check failed on a clip (non-fatal): {e}")
+        return {"text": ""}
+    finally:
+        os.remove(tmp_path)
+
+
 class LearnRequest(BaseModel):
     clip_id: str
     name: str

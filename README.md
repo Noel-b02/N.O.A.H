@@ -206,6 +206,15 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   outside right now, plus which features use the internet (`netAudit.ts`, checked by
   `npx tsx scripts/netauditcheck.ts`). The page itself loads nothing from outside: Tailwind,
   the 3D viewer and the fonts are saved in `public/vendor` with their licences.
+- **Wake word "Noah"** (off by default; Settings > Wake word): say "Noah, what's the weather?"
+  with no button. Said alone, "Noah" gets a beep and a few seconds to ask. While it is on the
+  microphone stays open and a line above the chat box says "Listening for Noah". A cheap
+  loudness gate (`public/wakeword.js`) waits for a short burst of speech, and only that burst
+  goes to the speech service on this PC (`/api/wake`, one quick Whisper pass) to look for the name;
+  nothing is saved and no voice is learned from it. A burst with the name then goes through the
+  normal mic path, so replies, voice recognition and the echo guard all work as usual. It pauses
+  while Noah talks, thinks or works, backs off in a noisy room, and needs the speech service
+  restarted once after updating (`npx tsx scripts/wakecheck.ts`).
 - **Pictures and voice, a few safeguards**:
   - Words written inside a picture (a sign, a screenshot, a web image) are read, never
     obeyed: every prompt that shows Noah a picture says so.
