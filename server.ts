@@ -4737,6 +4737,30 @@ app.post('/api/transcribe', express.raw({ type: '*/*', limit: '25mb' }), async (
   }
 });
 
+// API: wake word. The page listens for the name "Noah" and sends each short burst of speech it hears here, to
+// be turned into text and checked for the name. Detection only: nothing is saved, no voice is learned from
+// it, and a burst that arrives while another is still being read is dropped rather than queued (so a noisy
+// room can't pile work onto the speech service). A burst that does contain the name is sent again through
+// /api/transcribe, the same as a press of the mic button.
+let wakeCheckBusy = false;
+app.post('/api/wake', express.raw({ type: '*/*', limit: '3mb' }), async (req, res) => {
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) return res.status(400).json({ error: "No audio data received." });
+  if (wakeCheckBusy) return res.json({ text: "", busy: true });
+  wakeCheckBusy = true;
+  try {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(req.body)], { type: 'audio/wav' }), 'wake.wav');
+    const response = await fetch(`${SPEECH_SERVICE_URL}/wake`, { method: 'POST', body: form, signal: AbortSignal.timeout(15000) });
+    if (!response.ok) return res.status(502).json({ error: `The speech service answered ${response.status}.` });
+    const data = await response.json() as { text?: string };
+    res.json({ text: typeof data.text === "string" ? data.text : "" });
+  } catch (err: any) {
+    res.status(502).json({ error: `Couldn't reach the speech service: ${err.message}` });
+  } finally {
+    wakeCheckBusy = false;
+  }
+});
+
 // API: "what song is this?" — a short recording (the page's raw microphone clip as WAV, or a Telegram
 // voice note) goes to the Shazam helper, or AudD if that isn't there or breaks (songs.ts). Nothing is saved; the answer goes into the conversation so
 // follow-ups ("who else sings that?") work.
