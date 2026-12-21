@@ -8,6 +8,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { execFile } from "child_process";
 import { HostUse, isLoopbackHost, outsideHostLog } from "./trace";
+import { checkInstalled, globeDir } from "./globe";
 
 export interface PageReference { host: string; files: string[] }
 export interface Feature { name: string; goesTo: string; when: string; on: boolean }
@@ -81,6 +82,7 @@ export function featureList(env: NodeJS.ProcessEnv, root: string, exists: (p: st
     { name: "What song is this?", goesTo: "Shazam (from the helper on this PC); AudD only if a key is set", when: "only after you ask, and only the short clip", on: exists(path.join(root, "song", "venv")) || !!env.AUDD_API_TOKEN },
     { name: "Telegram bridge", goesTo: "Telegram's servers (your messages go through them)", when: "whenever the bridge is running", on: !!env.TELEGRAM_BOT_TOKEN },
     { name: "Downloading AI models", goesTo: "Hugging Face", when: "the first time a model is used, then never again", on: true },
+    { name: "Globe (God's Eye View)", goesTo: "dozens of public data providers (flights, ships, satellites, map imagery), asked by the globe's own page (shown inside Noah's window, but not Noah's code)", when: "only while the globe is open", on: checkInstalled(globeDir(env, root), exists).ok },
   ];
 }
 
@@ -90,11 +92,12 @@ $ErrorActionPreference = 'Stop'
 $procs = @{}
 Get-CimInstance Win32_Process | ForEach-Object { $procs[[int]$_.ProcessId] = $_ }
 $root = $env:NOAH_ROOT
+$globe = $env:NOAH_GLOBE_DIR
 Get-NetTCPConnection -State Established | Where-Object {
   $_.RemoteAddress -notmatch '^(127\\.|::1$|0\\.0\\.0\\.0|::$|fe80:)'
 } | ForEach-Object {
   $p = $procs[[int]$_.OwningProcess]
-  if ($p -and (($p.CommandLine -and $p.CommandLine.Contains($root)) -or ($p.ExecutablePath -and $p.ExecutablePath.Contains($root)) -or $p.Name -match '^ollama')) {
+  if ($p -and (($p.CommandLine -and $p.CommandLine.Contains($root)) -or ($p.ExecutablePath -and $p.ExecutablePath.Contains($root)) -or ($globe -and $p.CommandLine -and $p.CommandLine.Contains($globe)) -or $p.Name -match '^ollama')) {
     [pscustomobject]@{ process = $p.Name; remote = "$($_.RemoteAddress):$($_.RemotePort)"; state = [string]$_.State }
   }
 } | Select-Object -First 60 | ConvertTo-Json -Compress
@@ -102,7 +105,7 @@ Get-NetTCPConnection -State Established | Where-Object {
 
 export function snapshotConnections(root: string): Promise<OpenConnection[] | null> {
   return new Promise((resolve) => {
-    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", SNAPSHOT_SCRIPT], { timeout: 12000, windowsHide: true, env: { ...process.env, NOAH_ROOT: root } }, (err, stdout) => {
+    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", SNAPSHOT_SCRIPT], { timeout: 12000, windowsHide: true, env: { ...process.env, NOAH_ROOT: root, NOAH_GLOBE_DIR: globeDir(process.env, root) } }, (err, stdout) => {
       if (err) return resolve(null);
       try {
         const text = String(stdout).trim();

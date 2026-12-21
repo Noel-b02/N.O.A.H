@@ -215,6 +215,27 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   normal mic path, so replies, voice recognition and the echo guard all work as usual. It pauses
   while Noah talks, thinks or works, backs off in a noisy room, and needs the speech service
   restarted once after updating (`npx tsx scripts/wakecheck.ts`).
+- **Loading screen**: while Noah gets ready, a screen with his core shows what is up (the server,
+  the chat model, search, speech) from the same status check the page already makes. It leaves on its
+  own, never later than 12 seconds, or at once with a click or Esc (`public/bootscreen.js`).
+- **The globe** (optional, separate): a **GLOBE** button in the header opens
+  [God's Eye View](https://github.com/bilawalsidhu/gods-eye-view) (MIT, someone else's project), a live
+  3D globe of flights, ships, satellites, weather and public cameras, inside Noah's window (Esc or
+  Close hides it; "Open in a tab" opens it on its own, which 'my location' and voice need). Noah starts
+  it when you press the button and stops it when he quits. It is not part of Noah: it loads data from
+  many outside sites by itself, so Noah's own page still loads nothing from outside (the Privacy audit
+  lists it as a feature that uses the internet). It sits in a sandboxed frame with no microphone or
+  location, and it never gets Noah's keys. The project refuses to be framed by default, so Noah runs its
+  server through `globe-serve.mjs`, which lets Noah's own address (only) frame its main page and
+  changes none of its files.
+  The globe works without any API key. Its optional keys (ships, more flights, 3D cities, street photos...)
+  go in the `.env` inside its own folder, never in Noah's: the panel's **API keys** button shows which are
+  filled in (names only) and opens that file in Notepad for you to type them in; it restarts itself when
+  you save. Install it once next to Noah's folder:
+  `git clone --depth 1 https://github.com/bilawalsidhu/gods-eye-view.git ..\\gods-eye-view`, then in
+  that folder `npm ci --ignore-scripts` (Node 24). `GLOBE_DIR` and `GLOBE_PORT` change where it lives
+  and which port it uses (default 4173). Its bundled and live data has its own licences (see its
+  `LICENSE` and `DATA_SOURCES.md`). The launcher is `globe.ts` (`npx tsx scripts/globecheck.ts`).
 - **Pictures and voice, a few safeguards**:
   - Words written inside a picture (a sign, a screenshot, a web image) are read, never
     obeyed: every prompt that shows Noah a picture says so.
