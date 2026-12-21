@@ -14,6 +14,7 @@ import { getWeatherReport, placeFromMessage } from './weather';
 import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
 import { parseSystemCommand, needsConfirm, confirmQuestion, runSystemCommand, SystemCommand } from "./systemControls";
 import { buildReport } from './netAudit';
+import { checkInstalled, createGlobe, ensureKeysFile, globeDir, keyStatus, openKeysFile } from './globe';
 import { traceMiddleware, currentTrace, traceFields, setTraceIntent, withPurpose, noteModelCall, tracePhase, installFetchRecorder } from "./trace";
 import { IMAGE_TEXT_RULE, firstLookPrompt, parseFirstLook, unusablePictureReply, lookLine, FirstLook } from "./imageLook";
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, claimPrompt, parseClaim, Intent } from "./backgroundPrompts";
@@ -4230,6 +4231,27 @@ app.get('/reports/:name', (req, res) => {
   res.type("html").send(reportPage(markdown, titleOf(markdown, req.params.name)));
 });
 
+// The globe (God's Eye View, a separate program next to Noah's folder; see globe.ts). Noah starts it when the
+// GLOBE button is pressed and the page shows it in a panel (a frame; only Noah's own page may frame it). It is stopped when Noah quits.
+const globe = createGlobe({ dir: globeDir(process.env, __dirname), noahPort: PORT, log: line => console.log(line) });
+app.get('/api/globe', async (_req, res) => { res.json(await globe.status()); });
+app.post('/api/globe/open', async (_req, res) => { res.json(await globe.open()); });
+// The globe's API keys: which are filled in (names only, never values), and opening its .env in Notepad so you
+// type them yourself. Keys never go through Noah or his page.
+app.get('/api/globe/keys', (_req, res) => {
+  const dir = globeDir(process.env, __dirname);
+  if (!checkInstalled(dir).ok) { res.json({ installed: false, keys: [] }); return; }
+  res.json({ installed: true, ...keyStatus(dir) });
+});
+app.post('/api/globe/keys/open', (_req, res) => {
+  const dir = globeDir(process.env, __dirname);
+  if (!checkInstalled(dir).ok) { res.status(409).json({ ok: false, error: "The globe isn't installed." }); return; }
+  const made = ensureKeysFile(dir);
+  if (!made.ok) { res.status(500).json({ ok: false, error: `Couldn't make the keys file: ${made.error}` }); return; }
+  openKeysFile(made.file);
+  res.json({ ok: true, file: made.file, created: made.created });
+});
+
 // API: the private-mode audit. Which outside hosts the server has contacted (host names and counts only),
 // which outside addresses the page itself loads from, and which of Noah's processes hold an open connection
 // to anything beyond this PC right now. Read-only; nothing here sends anything anywhere.
@@ -8431,6 +8453,7 @@ function shutdown(signal: string) {
   stopSpeechService();
   stopVisionService();
   stopMcpServers();
+  globe.stop();
   process.exit(0);
 }
 
@@ -8449,4 +8472,5 @@ process.on("exit", () => {
   stopSpeechService();
   stopVisionService();
   stopMcpServers();
+  globe.stop();
 });

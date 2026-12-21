@@ -190,6 +190,47 @@
 </head>
 <body class="text-slate-200 h-screen flex flex-col overflow-hidden relative">
 
+  <!-- Loading screen (see bootscreen.js). Its styles are here, not in Tailwind, so it is drawn at once. -->
+  <style>
+    #boot-screen { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px;
+      background: radial-gradient(circle at 50% 42%, #061426 0%, #01040d 65%); cursor: pointer; transition: opacity .55s ease, visibility .55s;
+      font-family: 'Rajdhani', sans-serif; color: #94a3b8; animation: boot-failsafe 0s 15s forwards; }
+    #boot-screen.boot-leaving { opacity: 0; visibility: hidden; pointer-events: none; }
+    @keyframes boot-failsafe { to { visibility: hidden; pointer-events: none; } }  /* even if the script never runs */
+    #boot-screen .boot-core { position: relative; width: 150px; height: 150px; }
+    #boot-screen .boot-core i { position: absolute; border-radius: 50%; border: 1px solid var(--glow, #22d3ee); }
+    #boot-screen .boot-core i:nth-child(1) { inset: 0; border-style: dashed; opacity: .35; animation: boot-spin 14s linear infinite; }
+    #boot-screen .boot-core i:nth-child(2) { inset: 18px; border-width: 2px; border-style: dotted; opacity: .5; animation: boot-spin 7s linear infinite reverse; }
+    #boot-screen .boot-core i:nth-child(3) { inset: 38px; border-color: transparent; border-top-color: var(--glow, #22d3ee); border-bottom-color: var(--glow, #22d3ee); animation: boot-spin 2.4s linear infinite; }
+    #boot-screen .boot-core i:nth-child(4) { inset: 60px; border: 0; background: var(--glow, #22d3ee); box-shadow: 0 0 28px 8px var(--glow, #22d3ee); animation: boot-pulse 1.8s ease-in-out infinite; }
+    @keyframes boot-spin { to { transform: rotate(360deg); } }
+    @keyframes boot-pulse { 50% { opacity: .55; transform: scale(.82); } }
+    #boot-screen h1 { margin: 0; font-family: 'Orbitron', 'Rajdhani', sans-serif; font-size: 34px; letter-spacing: .32em; padding-left: .32em; color: #e0f7ff; }
+    #boot-screen p { margin: 0; letter-spacing: .28em; text-transform: uppercase; font-size: 12px; }
+    #boot-screen .boot-track { width: min(320px, 70vw); height: 2px; background: rgba(148,163,184,.2); }
+    #boot-bar { height: 100%; width: 0; background: var(--glow, #22d3ee); box-shadow: 0 0 10px var(--glow, #22d3ee); transition: width .35s ease; }
+    #boot-screen ul { list-style: none; margin: 0; padding: 0; width: min(320px, 70vw); font-size: 12px; letter-spacing: .2em; }
+    #boot-screen li { display: flex; justify-content: space-between; padding: 3px 0; }
+    #boot-screen li[data-state="online"] .boot-state { color: #34d399; }
+    #boot-screen li[data-state="offline"] .boot-state { color: #fb7185; }
+    #boot-screen .boot-skip { font-size: 10px; opacity: .5; }
+    @media (prefers-reduced-motion: reduce) { #boot-screen .boot-core i { animation: none !important; } }
+  </style>
+  <div id="boot-screen" role="status" aria-label="Noah is starting">
+    <div class="boot-core" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    <h1>N.O.A.H.</h1>
+    <p id="boot-status">Waking up...</p>
+    <div class="boot-track"><div id="boot-bar"></div></div>
+    <ul>
+        <li id="boot-core" data-state="waiting"><span>CORE</span><span class="boot-state">...</span></li>
+        <li id="boot-ollama" data-state="waiting"><span>COGNITION</span><span class="boot-state">...</span></li>
+        <li id="boot-searxng" data-state="waiting"><span>DATA GRID</span><span class="boot-state">...</span></li>
+        <li id="boot-speech" data-state="waiting"><span>SPEECH</span><span class="boot-state">...</span></li>
+    </ul>
+    <p class="boot-skip">click or press Esc to skip</p>
+  </div>
+  <script src="/bootscreen.js"></script>
+
   <!-- Background orb (see orb.js). Sits behind everything; turned on/off in Settings. -->
   <canvas id="noah-orb" aria-hidden="true" style="position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;display:none"></canvas>
 
@@ -249,6 +290,7 @@
 
     <div class="flex items-center space-x-6">
       <button id="open-models-panel-btn" onclick="openModelsPanel()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">SYSTEM</button>
+      <button id="open-globe-btn" onclick="openGlobe()" title="God's Eye View: a live 3D globe of flights, ships, satellites and more" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">GLOBE</button>
       <button id="open-agent-panel-btn" onclick="openAgentPanel()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">AGENT</button>
       <button id="open-settings-panel-btn" onclick="openSettingsPanel()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">SETTINGS</button>
 
@@ -741,6 +783,26 @@
         </div>
       </div>
     </section>
+    <!-- GLOBE: God's Eye View shown inside Noah's window. It is another program's page in a frame, set up in openGlobe(). -->
+    <section id="globe-panel" class="hidden absolute inset-0 z-30 flex flex-col bg-slate-950">
+      <div class="flex items-center justify-between px-4 py-2 border-b border-cyan-500/20 bg-slate-950/95 font-mono text-[10px] tracking-widest uppercase">
+        <span class="text-cyan-400 font-bold">GLOBE <span class="text-slate-500 normal-case tracking-normal ml-2">God's Eye View. Loads live data from public sites; Noah's own page does not.</span></span>
+        <span class="flex items-center gap-3">
+          <button id="globe-keys-btn" type="button" onclick="toggleGlobeKeys()" class="text-slate-400 hover:text-cyan-300 uppercase tracking-widest" title="Which API keys the globe has, and where to add them">API keys</button>
+          <button id="globe-tab-btn" type="button" onclick="openGlobeInTab()" class="text-slate-400 hover:text-cyan-300 uppercase tracking-widest" title="The same globe in its own browser tab (needed for 'my location' and voice)">Open in a tab</button>
+          <button type="button" onclick="closeGlobePanel()" class="text-cyan-400 hover:text-cyan-200 font-bold uppercase tracking-widest border border-cyan-500/40 px-3 py-1 rounded">Close</button>
+        </span>
+      </div>
+      <div id="globe-keys" class="hidden px-4 py-3 border-b border-cyan-500/20 bg-slate-900/80 text-xs font-mono text-slate-300">
+        <p class="text-slate-400 mb-2">Keys are optional (the globe works without them) and are typed into the globe's own file, not here. Noah only shows which are filled in.</p>
+        <ul id="globe-keys-list" class="space-y-1 mb-3"></ul>
+        <button type="button" onclick="openGlobeKeysFile()" class="text-cyan-400 hover:text-cyan-200 font-bold uppercase tracking-widest border border-cyan-500/40 px-3 py-1 rounded">Open keys file in Notepad</button>
+        <span id="globe-keys-note" class="ml-3 text-slate-500"></span>
+      </div>
+      <div id="globe-status" class="px-4 py-2 text-xs text-slate-400 font-mono"></div>
+      <iframe id="globe-frame" title="God's Eye View" class="flex-1 w-full border-0 hidden" allow="fullscreen; clipboard-write" referrerpolicy="no-referrer"
+        sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-pointer-lock allow-forms allow-modals allow-downloads"></iframe>
+    </section>
   </main>
 
   <!-- Control Scripts & Visual Interactions -->
@@ -847,6 +909,75 @@
       closeSettingsPanel();
       modelViewerPanel.classList.remove('hidden');
     }
+
+    // GLOBE: God's Eye View is a separate program (see globe.ts) that Noah starts if it isn't running. The whole
+    // app is shown here in a frame, the only way another site's page sits inside Noah's: it is sandboxed (it
+    // can't move or replace this window), it gets no microphone or location, the globe's server only allows
+    // Noah's own address to frame it, and the address comes from Noah's server, never from the page's text or
+    // a message.
+    let globeUrls = null;
+    let globeOpening = false;
+    async function openGlobe() {
+      const panel = document.getElementById('globe-panel');
+      const frame = document.getElementById('globe-frame');
+      const note = document.getElementById('globe-status');
+      panel.classList.remove('hidden');
+      if (frame.src && !frame.classList.contains('hidden')) return;     // already loaded: just show it again
+      if (globeOpening) return;
+      globeOpening = true;
+      note.textContent = 'Starting God\'s Eye View... the first start takes a minute.';
+      try {
+        const res = await fetch('/api/globe/open', { method: 'POST' });
+        const data = await res.json();
+        if (data.ok && data.url) {
+          globeUrls = data;
+          frame.src = data.url;
+          frame.classList.remove('hidden');
+          note.textContent = '';
+          note.classList.add('hidden');
+        } else {
+          note.textContent = data.error || 'Couldn\'t start the globe.';
+        }
+      } catch (err) {
+        note.textContent = 'Couldn\'t reach Noah\'s server.';
+      }
+      globeOpening = false;
+    }
+    async function toggleGlobeKeys() {
+      const box = document.getElementById('globe-keys');
+      if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
+      box.classList.remove('hidden');
+      await refreshGlobeKeys();
+    }
+    async function refreshGlobeKeys() {
+      const list = document.getElementById('globe-keys-list');
+      list.textContent = '';
+      try {
+        const data = await (await fetch('/api/globe/keys')).json();
+        if (!data.installed) { list.textContent = 'The globe isn\'t installed.'; return; }
+        for (const k of data.keys) {
+          const li = document.createElement('li');
+          const mark = document.createElement('span');
+          mark.textContent = k.set ? 'SET   ' : 'not set';
+          mark.className = (k.set ? 'text-emerald-400' : 'text-slate-500') + ' font-bold inline-block w-16';
+          const name = document.createElement('span');
+          name.textContent = k.name + ': ' + k.unlocks + (k.free ? ' (' + k.free + ')' : '');
+          li.append(mark, name);
+          list.appendChild(li);
+        }
+      } catch (err) { list.textContent = 'Couldn\'t reach Noah\'s server.'; }
+    }
+    async function openGlobeKeysFile() {
+      const note = document.getElementById('globe-keys-note');
+      try {
+        const data = await (await fetch('/api/globe/keys/open', { method: 'POST' })).json();
+        note.textContent = data.ok ? 'Opened. Save the file: the globe restarts itself within a few seconds. If the picture stays frozen, close this panel and press GLOBE again.' : (data.error || 'Couldn\'t open it.');
+      } catch (err) { note.textContent = 'Couldn\'t reach Noah\'s server.'; }
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && !document.getElementById('globe-keys').classList.contains('hidden')) refreshGlobeKeys(); });
+    function closeGlobePanel() { document.getElementById('globe-panel').classList.add('hidden'); }
+    function openGlobeInTab() { if (globeUrls) window.open(globeUrls.url, '_blank', 'noopener'); }
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && !document.getElementById('globe-panel').classList.contains('hidden')) closeGlobePanel(); });
 
     // Settings > Privacy audit. Everything is put on the page with textContent, never as HTML.
     async function runPrivacyAudit() {
@@ -2267,6 +2398,7 @@
         setServiceDot('svc-ollama', data.services.ollama);
         setServiceDot('svc-searxng', data.services.searxng);
         setServiceDot('svc-speech', data.services.speech);
+        if (window.noahBoot) window.noahBoot.update(data.services);
         setMeshGenState(data.fusionAvailable, data.generating);
         orbWorking = Boolean(data.generating || data.toolsBusy || (data.agentProgress && data.agentProgress.active));
         if (typeof data.coreIntegrityPercent === 'number') {
