@@ -729,6 +729,16 @@
         </div>
 
         <div class="space-y-2">
+          <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Email</h3>
+          <p class="text-xs text-slate-500 leading-relaxed">Lets Noah read your inbox from the copy Thunderbird keeps on this PC: "check my email", "read number 2", "summarise my emails". Read only: he can't send, delete or change anything, and what's in your mail isn't kept in his memory.</p>
+          <div class="flex items-center gap-3">
+            <button id="settings-email-toggle" type="button" onclick="toggleEmail()" class="bg-cyan-950/40 hover:bg-cyan-500/15 border border-cyan-500/40 text-cyan-400 font-bold tracking-widest text-[10px] px-4 py-2 rounded uppercase transition duration-300">Turn on</button>
+            <span id="settings-email-status" class="text-[10px] text-slate-500 font-mono uppercase tracking-widest"></span>
+          </div>
+          <p id="settings-email-hint" class="text-[10px] text-slate-600 font-mono"></p>
+        </div>
+
+        <div class="space-y-2">
           <h3 class="text-[10px] font-black text-cyan-400 tracking-widest uppercase">Spoken replies</h3>
           <p class="text-xs text-slate-500 leading-relaxed">When Noah reads its replies out loud. The VOICE ON/OFF button still overrides this for the current session.</p>
           <select id="settings-spoken-replies" onchange="onSpokenRepliesChange()" class="w-full bg-slate-950 border border-cyan-500/30 text-slate-300 font-mono text-xs rounded px-3 py-2">
@@ -1617,7 +1627,16 @@
     let cameraPollTimer = null;
     let cameraPollTries = 0;
 
+    let emailEnabled = false;
+    function toggleEmail() { updateServerSettings({ emailEnabled: !emailEnabled }, 'settings-email-hint'); }
+
     function renderServerSettings(s) {
+      // Email
+      emailEnabled = s.email.enabled;
+      document.getElementById('settings-email-toggle').textContent = emailEnabled ? 'Turn off' : 'Turn on';
+      document.getElementById('settings-email-status').textContent = emailEnabled ? 'on' : 'off';
+      document.getElementById('settings-email-hint').textContent = s.email.found ? '' : 'No downloaded inbox found yet: set up your account in Thunderbird and let it download.';
+
       // Voice
       const voiceSelect = document.getElementById('settings-voice-select');
       const speed = document.getElementById('settings-voice-speed');
@@ -3814,7 +3833,8 @@
     function escapeHtml(text) {
       const div = document.createElement('div');
       div.textContent = text;
-      return div.innerHTML;
+      // innerHTML leaves quotes alone, and this is also used inside attributes (a link's href, an image's alt).
+      return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     // Wraps bare URLs in clickable links. Escapes first, then finds URLs in

@@ -15,7 +15,8 @@ import { callOllamaModel, setResidentModels, keepAliveFor } from './ollama';
 import { parseSystemCommand, needsConfirm, confirmQuestion, runSystemCommand, SystemCommand } from "./systemControls";
 import { buildReport } from './netAudit';
 import { checkInstalled, createGlobe, ensureKeysFile, globeDir, keyStatus, openKeysFile } from './globe';
-import { traceMiddleware, currentTrace, traceFields, setTraceIntent, withPurpose, noteModelCall, tracePhase, installFetchRecorder } from "./trace";
+import { createMailDesk, findInboxes, parseMailRequest } from "./mail";
+import { isLoopbackHost, traceMiddleware, currentTrace, traceFields, setTraceIntent, withPurpose, noteModelCall, tracePhase, installFetchRecorder } from "./trace";
 import { IMAGE_TEXT_RULE, firstLookPrompt, parseFirstLook, unusablePictureReply, lookLine, FirstLook } from "./imageLook";
 import { PERSONAL_DETAIL_HINT_PATTERN, SETTINGS_TOPIC_PATTERN, SETTINGS_REQUEST_PATTERN, OBVIOUS_SEARCH_FOLLOWUP_PATTERN, describeVoice, memoryFactPrompt, settingsPrompt, searchFollowupPrompt, searchQueryPrompt, compareQuestionPrompt, routePrompt, modificationIntentPrompt, intentPrompt, lessonPrompt, correctionCheckPrompt, recallSubjectPrompt, recallFilterPrompt, parseIntent, recallTopicPrompt, generationSubjectPrompt, claimPrompt, parseClaim, Intent } from "./backgroundPrompts";
 import { previewAgentPlan, runAgent, getAgentProgress } from './agent';
@@ -39,6 +40,13 @@ const PORT = Number(process.env.PORT) || 3000;
 // base64-encoded photo attachment (which also inflates ~33% over the raw
 // file size), so this needs raising explicitly.
 installFetchRecorder();   // notes each call a chat request makes, for the "what I did" card and the outside-host log
+// Noah only listens on this PC, but a web page can point its own host name at 127.0.0.1 and then read the
+// answers as its own ("DNS rebinding"). So a request must also be addressed to this PC by name.
+app.use((req, res, next) => {
+  const host = (req.headers.host ?? "").replace(/:\d+$/, "");
+  if (isLoopbackHost(host)) return next();
+  res.status(403).type("text/plain").send("Noah only answers on this PC (use http://localhost).");
+});
 app.use(express.json({ limit: "15mb" }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -1024,6 +1032,7 @@ interface NoahSettings {
   voice?: string;          // Kokoro voice id, e.g. "bm_george"
   speed?: number;          // Kokoro speed multiplier
   visionEnabled?: boolean; // overrides VISION_SERVICE_AUTOSTART
+  emailEnabled?: boolean;  // read-only email (mail.ts); off unless switched on in Settings
   cameraIndex?: number;    // overrides VISION_CAMERA_INDEX
 }
 
@@ -4865,6 +4874,7 @@ async function buildSettingsResponse() {
     listCameras()
   ]);
   return {
+    email: { enabled: noahSettings.emailEnabled === true, found: findInboxes(process.env).length > 0 },
     voice: {
       selected: noahSettings.voice ?? null,     // null = speech service default
       speed: noahSettings.speed ?? null,
@@ -4885,7 +4895,7 @@ app.get('/api/settings', async (_req, res) => {
 
 let settingsUpdateInFlight = false;
 
-interface NoahSettingsPatch { voice?: string | null; speed?: number | null; visionEnabled?: boolean; cameraIndex?: number }
+interface NoahSettingsPatch { voice?: string | null; speed?: number | null; visionEnabled?: boolean; cameraIndex?: number; emailEnabled?: boolean }
 
 // Shared by the Settings panel (POST /api/settings) and chat requests like
 // "turn the camera off". Validates everything into a copy first, so a bad
@@ -4933,6 +4943,11 @@ async function applyNoahSettingsPatch(body: NoahSettingsPatch): Promise<{ status
         return { status: 400, error: "cameraIndex must be a whole number from 0 to 9." };
       }
       next.cameraIndex = body.cameraIndex;
+    }
+
+    if (body.emailEnabled !== undefined) {
+      if (typeof body.emailEnabled !== "boolean") return { status: 400, error: "emailEnabled must be true or false." };
+      next.emailEnabled = body.emailEnabled;
     }
 
     // All valid — commit.
@@ -5201,6 +5216,19 @@ app.post('/api/vision/live/:action', async (req, res) => {
 
 // API: Send chat prompt to the assistant
 app.use('/api/chat', traceMiddleware);
+// Email (read only): the inbox copy Thunderbird keeps on this PC.
+const MAIL_LIST_MARK = "(I showed a list of emails on screen. Their contents are not kept.)";
+const MAIL_OPEN_MARK = "(I showed an email on screen. Its contents are not kept.)";
+const mailDesk = createMailDesk({
+  files: () => findInboxes(process.env),
+  summarise: prompt => withPurpose("summarising your email", () => callOllamaModel(prompt, 120, CHAT_MODEL, 60000, 0.2)),
+  fetcherRunning: () => new Promise<boolean>(resolve => {
+    if (process.platform !== "win32") return resolve(true);
+    execFile("tasklist", ["/FI", "IMAGENAME eq thunderbird.exe", "/NH"], { windowsHide: true, timeout: 5000 },
+      (err, stdout) => resolve(err ? true : /thunderbird\.exe/i.test(String(stdout))));
+  }),
+});
+
 app.post('/api/chat', async (req, res) => {
   const { message: requestMessage, attachedImage, openModelId, currentDocumentId, channel, pickedPart } = req.body as {
     message: string;
@@ -5463,6 +5491,35 @@ app.post('/api/chat', async (req, res) => {
     if (Date.now() - offer.createdAt <= PENDING_MEMORY_EXPIRY_MS && MEMORY_YES_PATTERN.test(message) && !hasAttachedImage) {
       console.log(`[offer] "${message}" accepts Noah's offer — running: ${offer.request}`);
       message = offer.request;
+    }
+  }
+
+  // --- Email, read only (see mail.ts) ---
+  // Decided from the user's own words, before any model sees the message. The reply goes to the screen only:
+  // the history keeps a marker instead, so nothing from an email reaches memory, recall, Telegram or a later
+  // turn where Noah could act on it.
+  const lastLine = conversationHistory[conversationHistory.length - 1] ?? "";
+  const mailRequest = hasAttachedImage ? null : parseMailRequest(message, { hasList: lastLine === `Assistant: ${MAIL_LIST_MARK}`, hasOpen: lastLine === `Assistant: ${MAIL_OPEN_MARK}` });
+  if (mailRequest) {
+    const mailReply = (reply: string, kept: string) => {
+      conversationHistory.push(`User${channelTag}: ${message}`);
+      conversationHistory.push(`Assistant${channelTag}: ${kept}`);
+      saveHistory();
+      requestInFlight = false;
+      return res.json({ response: reply, hasProposedChanges: false });
+    };
+    const say = (reply: string) => mailReply(reply, reply);
+    if (channel === "telegram") return say("I only read email out on the PC.");
+    if (!noahSettings.emailEnabled) return say("Email reading is off. Turn it on in Settings, under Email.");
+    if (!(await getAdmin()).admin) return say(adminDeniedReply("Your email"));
+    try {
+      const reply = await mailDesk.answer(mailRequest);
+      console.log(`[mail] ${mailRequest.kind}`);      // never the contents
+      const opened = mailRequest.kind === "open" || mailRequest.kind === "ask";
+      return mailReply(reply, mailRequest.kind === "readonly" ? reply : opened ? MAIL_OPEN_MARK : MAIL_LIST_MARK);
+    } catch (err: any) {
+      console.log(`[mail] failed: ${err.code ?? err.name}`);
+      return say("I couldn't read your email just now. Thunderbird may be rewriting the file; try again in a moment.");
     }
   }
 
