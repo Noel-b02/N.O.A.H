@@ -74,6 +74,11 @@ export function scanPage(publicDir: string, files: string[] = ["index.html", "or
   return [...byHost.entries()].map(([host, fs_]) => ({ host, files: [...fs_] })).sort((a, b) => a.host.localeCompare(b.host));
 }
 
+// Is email switched on in Settings (settings.json)?
+function emailOn(root: string): boolean {
+  try { return JSON.parse(fs.readFileSync(path.join(root, "settings.json"), "utf8")).emailEnabled === true; } catch { return false; }
+}
+
 export function featureList(env: NodeJS.ProcessEnv, root: string, exists: (p: string) => boolean = fs.existsSync): Feature[] {
   return [
     { name: "Web search", goesTo: "the search engines your local SearXNG (in Docker) asks on Noah's behalf: Noah only talks to it on this PC, so its outgoing requests can't be listed here", when: "when a question needs the web", on: true },
@@ -82,6 +87,7 @@ export function featureList(env: NodeJS.ProcessEnv, root: string, exists: (p: st
     { name: "What song is this?", goesTo: "Shazam (from the helper on this PC); AudD only if a key is set", when: "only after you ask, and only the short clip", on: exists(path.join(root, "song", "venv")) || !!env.AUDD_API_TOKEN },
     { name: "Telegram bridge", goesTo: "Telegram's servers (your messages go through them)", when: "whenever the bridge is running", on: !!env.TELEGRAM_BOT_TOKEN },
     { name: "Downloading AI models", goesTo: "Hugging Face", when: "the first time a model is used, then never again", on: true },
+    { name: "Email (read only)", goesTo: "nothing from Noah: he reads Thunderbird's copy on this PC. Thunderbird itself connects to your mail provider", when: "when you ask about your email", on: emailOn(root) },
     { name: "Globe (God's Eye View)", goesTo: "dozens of public data providers (flights, ships, satellites, map imagery), asked by the globe's own page (shown inside Noah's window, but not Noah's code)", when: "only while the globe is open", on: checkInstalled(globeDir(env, root), exists).ok },
   ];
 }

@@ -215,6 +215,15 @@ doesn't apply in the UK, EU or South Korea, so it's optional and you add it your
   normal mic path, so replies, voice recognition and the echo guard all work as usual. It pauses
   while Noah talks, thinks or works, backs off in a noisy room, and needs the speech service
   restarted once after updating (`npx tsx scripts/wakecheck.ts`).
+- **Email, read only** (off until you switch it on in Settings): "check my email", "any emails from
+  Amazon today?", "read number 2", "summarise my emails". [Thunderbird](https://www.thunderbird.net)
+  signs in to your account and keeps a copy of the inbox on your PC; Noah reads that file, so he never
+  has your password, never connects to your mail provider and can't send, delete or change anything.
+  Set up: add your account in Thunderbird, then on your Inbox choose Properties > Synchronization >
+  Download Now, and leave Thunderbird running so new mail keeps arriving. Because anyone can email
+  you, nothing in an email can make Noah do anything: your own words decide what happens, the local
+  model only describes one email at a time, links are removed, and what was in your mail isn't kept in
+  the chat history or memory. Only the owner can ask, and not over Telegram (`mail.ts`).
 - **Loading screen**: while Noah gets ready, a screen with his core shows what is up (the server,
   the chat model, search, speech) from the same status check the page already makes. It leaves on its
   own, never later than 12 seconds, or at once with a click or Esc (`public/bootscreen.js`).
