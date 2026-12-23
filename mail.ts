@@ -147,21 +147,71 @@ export function tidy(text: string): string {
 
 const oneLine = (s: string, max: number) => { const t = tidy(s).replace(/\s+/g, " "); return t.length > max ? t.slice(0, max - 1).trimEnd() + "…" : t; };
 
+const HEAD_BYTES = 65536;                     // more than any real header block
+const CHUNK_BYTES = 4 * 1024 * 1024;
+const RECHECK = 200;
+
+// A copy of its own: a piece cut out of a string keeps the whole string in memory, here one per message.
+const own = (s: string) => Buffer.from(s, "utf8").toString("utf8");
+const isDeleted = (status: string | undefined) => (parseInt(status ?? "0", 16) & 0x0008) !== 0;   // deleted, not yet compacted away
+
+// The header details of the message starting at `at` in `buf`, or null if it has been deleted.
+function headerAt(buf: Buffer, at: number, file: string, offset: number): MailHeader | null {
+  const from = buf.indexOf(10, at) + 1;
+  const window = buf.subarray(from, from + HEAD_BYTES);
+  // Only the header block is turned into text.
+  const blank = window.indexOf(window[window.indexOf(10) - 1] === 13 ? "\r\n\r\n" : "\n\n");
+  const h = parseHeaders(splitHead(window.toString("latin1", 0, blank < 0 ? window.length : blank + 4)).head);
+  if (isDeleted(h.get("x-mozilla-status"))) return null;
+  const sender = parseSender(decodeWords(h.get("from") ?? ""));
+  const date = Date.parse((h.get("date") ?? "").replace(/\s*\([^)]*\)\s*$/, ""));
+  return { file, start: offset, end: offset, date: Number.isNaN(date) ? 0 : date, from: own(oneLine(sender.name, 60)), address: own(sender.address.toLowerCase()), subject: own(oneLine(decodeWords(h.get("subject") ?? ""), 120)), id: own(h.get("message-id") ?? `${file}:${offset}`) };
+}
+
+// Indexes the file from `from` (the start of a message) to `size`, a piece at a time: an inbox can be many
+// gigabytes, far more than can be held at once, and Noah has to stay responsive while it is read.
+export async function scanMbox(file: string, from: number, size: number, chunkBytes = CHUNK_BYTES): Promise<{ headers: MailHeader[]; lastStart: number }> {
+  const headers: MailHeader[] = [];
+  const fd = await fs.promises.open(file, "r");
+  try {
+    let buf = Buffer.alloc(0), base = from, pos = from, lastStart = from;
+    let previous: MailHeader | null = null;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(Math.max(0, Math.min(chunkBytes, size - pos)));
+      const read = chunk.length ? (await fd.read(chunk, 0, chunk.length, pos)).bytesRead : 0;
+      pos += read;
+      buf = Buffer.concat([buf, chunk.subarray(0, read)]);
+      const end = pos >= size || !read;
+      // Only messages whose whole header block is in hand; the rest wait for the next piece.
+      const limit = end ? buf.length : buf.length - HEAD_BYTES;
+      if (limit > 1) {
+        for (const at of messageStarts(buf)) {
+          if (at >= limit) break;
+          if (at === 0 && base !== from) continue;      // the middle of a line, not the start of one
+          if (previous) previous.end = base + at;
+          lastStart = base + at;
+          previous = headerAt(buf, at, file, base + at);
+          if (previous) headers.push(previous);
+        }
+        if (!end) { base += limit - 1; buf = buf.subarray(limit - 1); }   // keep the newline before the next one
+      }
+      if (end) break;
+    }
+    if (previous) previous.end = size;
+    return { headers, lastStart };
+  } finally {
+    await fd.close();
+  }
+}
+
+// The same index for a mailbox already in memory.
 export function indexMbox(buf: Buffer, file: string): MailHeader[] {
   const starts = messageStarts(buf);
-  const out: MailHeader[] = [];
-  for (let i = 0; i < starts.length; i++) {
-    const start = starts[i];
-    const end = i + 1 < starts.length ? starts[i + 1] : buf.length;
-    const eol = buf.indexOf(10, start);
-    const { head } = splitHead(buf.toString("latin1", eol + 1, Math.min(end, eol + 1 + 65536)));
-    const h = parseHeaders(head);
-    if (parseInt(h.get("x-mozilla-status") ?? "0", 16) & 0x0008) continue;      // deleted, not yet compacted away
-    const sender = parseSender(decodeWords(h.get("from") ?? ""));
-    const date = Date.parse((h.get("date") ?? "").replace(/\s*\([^)]*\)\s*$/, ""));
-    out.push({ file, start, end, date: Number.isNaN(date) ? 0 : date, from: oneLine(sender.name, 60), address: sender.address.toLowerCase(), subject: oneLine(decodeWords(h.get("subject") ?? ""), 120), id: h.get("message-id") ?? `${file}:${start}` });
-  }
-  return out;
+  return starts.map((start, i) => {
+    const h = headerAt(buf, start, file, start);
+    if (h) h.end = i + 1 < starts.length ? starts[i + 1] : buf.length;
+    return h;
+  }).filter((h): h is MailHeader => h !== null);
 }
 
 export interface MailBody { text: string; attachments: string[] }
@@ -177,20 +227,52 @@ export function parseMessage(raw: string): MailBody {
   return { text, attachments: parts.attachments.map(a => oneLine(a, 60)) };
 }
 
-export function createMailbox(files: () => string[]) {
-  const cache = new Map<string, { stamp: string; headers: MailHeader[] }>();
-  // Every message in the inbox, newest first. A file is only read again when it has changed.
-  function headers(): MailHeader[] {
-    const all: MailHeader[] = [];
-    for (const file of files()) {
-      const st = fs.statSync(file);
-      const stamp = `${st.size}:${st.mtimeMs}`;
-      let hit = cache.get(file);
-      if (!hit || hit.stamp !== stamp) cache.set(file, hit = { stamp, headers: indexMbox(fs.readFileSync(file), file) });
-      all.push(...hit.headers);
+export function createMailbox(files: () => string[], chunkBytes = CHUNK_BYTES) {
+  interface Indexed { size: number; mtime: number; headers: MailHeader[]; lastStart: number; mark: string }
+  const cache = new Map<string, Indexed>();
+  let sorted: MailHeader[] = [], stamp = "";
+  let inFlight: Promise<MailHeader[]> | null = null;
+
+  function markAt(file: string, start: number): string {
+    const buf = Buffer.alloc(200);
+    const fd = fs.openSync(file, "r");
+    try { return buf.toString("latin1", 0, fs.readSync(fd, buf, 0, buf.length, start)); } finally { fs.closeSync(fd); }
+  }
+
+  // Deleting marks a message where it is, so when only new mail is read, the recent ones are looked at again.
+  function stillThere(older: MailHeader[]): MailHeader[] {
+    const recent = new Set([...older].sort((a, b) => b.date - a.date).slice(0, RECHECK));
+    return older.filter(h => !recent.has(h) || !isDeleted(/^X-Mozilla-Status:\s*([0-9a-f]+)/im.exec(markAt(h.file, h.start))?.[1]));
+  }
+
+  async function index(file: string): Promise<string> {
+    const st = fs.statSync(file);
+    let hit = cache.get(file);
+    if (!hit || hit.size !== st.size || hit.mtime !== st.mtimeMs) {
+      // New mail is added at the end: if the last message is still where it was, only read from there on.
+      const grown = hit && st.size > hit.size && markAt(file, hit.lastStart) === hit.mark;
+      const found = await scanMbox(file, grown ? hit!.lastStart : 0, st.size, chunkBytes);
+      const older = grown ? stillThere(hit!.headers.filter(h => h.start < hit!.lastStart)) : [];
+      cache.set(file, hit = { size: st.size, mtime: st.mtimeMs, headers: older.concat(found.headers), lastStart: found.lastStart, mark: markAt(file, found.lastStart) });
     }
-    const seen = new Set<string>();
-    return all.sort((a, b) => b.date - a.date || b.start - a.start).filter(h => !seen.has(h.id) && !!seen.add(h.id));
+    return `${file}:${hit.size}:${hit.mtime}`;
+  }
+
+  async function refresh(): Promise<MailHeader[]> {
+    const list = files();
+    const stamps: string[] = [];
+    for (const file of list) stamps.push(await index(file));
+    if (stamps.join("|") !== stamp) {
+      const seen = new Set<string>();
+      sorted = list.flatMap(f => cache.get(f)!.headers).sort((a, b) => b.date - a.date || b.start - a.start).filter(h => !seen.has(h.id) && !!seen.add(h.id));
+      stamp = stamps.join("|");
+    }
+    return sorted;
+  }
+
+  // Every message in the inbox, newest first. Two questions at once share one read.
+  function headers(): Promise<MailHeader[]> {
+    return inFlight ??= refresh().finally(() => { inFlight = null; });
   }
   function body(h: MailHeader): MailBody {
     const length = Math.min(h.end - h.start, MAX_MESSAGE_BYTES);
@@ -345,7 +427,7 @@ export function createMailDesk(deps: MailDeskDeps) {
 
   async function answer(req: MailRequest): Promise<string> {
     if (req.kind === "readonly") return "I can only read your email. I can't send, reply, delete or change anything.";
-    const all = box.headers();
+    const all = await box.headers();
     if (!all.length) return "I can't find any downloaded email. Open Thunderbird, and in your Inbox's properties use Synchronization > Download Now.";
     if (req.kind === "ask") return open ? `About "${open.subject}" from ${open.from}: ${await summarise(open, req.question)}` : "Which email? Ask me to show your emails first.";
 
@@ -376,5 +458,8 @@ export function createMailDesk(deps: MailDeskDeps) {
     return `${heading}\n${lines.join("\n")}\n\nSay "read number 2"${req.kind === "list" ? ` or "summarise my emails"` : ""}.${await staleNote(all)}`;
   }
 
-  return { answer, count: () => box.headers().length };
+  // Reads the inbox ahead of the first question (the first pass over a big one takes a little while).
+  const warm = async () => { try { await box.headers(); } catch { /* the question itself will report it */ } };
+
+  return { answer, warm };
 }

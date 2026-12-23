@@ -4948,6 +4948,7 @@ async function applyNoahSettingsPatch(body: NoahSettingsPatch): Promise<{ status
     if (body.emailEnabled !== undefined) {
       if (typeof body.emailEnabled !== "boolean") return { status: 400, error: "emailEnabled must be true or false." };
       next.emailEnabled = body.emailEnabled;
+      if (body.emailEnabled) void mailDesk.warm();
     }
 
     // All valid — commit.
@@ -5228,6 +5229,8 @@ const mailDesk = createMailDesk({
       (err, stdout) => resolve(err ? true : /thunderbird\.exe/i.test(String(stdout))));
   }),
 });
+
+if (noahSettings.emailEnabled) setTimeout(() => void mailDesk.warm(), 15_000);   // read the inbox before it's asked about
 
 app.post('/api/chat', async (req, res) => {
   const { message: requestMessage, attachedImage, openModelId, currentDocumentId, channel, pickedPart } = req.body as {
