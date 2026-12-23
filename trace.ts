@@ -111,6 +111,7 @@ const INTENT_WORDS: Record<string, string> = {
   CORRECTION: "a correction",
   BIG: "something needing care or a tool",
   CHAT: "ordinary conversation",
+  EMAIL: "an email request (from your own words)",
 };
 
 export interface TraceSummary { totalMs: number; understood: string; steps: TraceStep[] }
