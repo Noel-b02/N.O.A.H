@@ -1345,21 +1345,20 @@ interface GpuStats {
   vramTotalMB: number;
 }
 
-function getGpuStats(): GpuStats | null {
-  try {
-    const output = execFileSync("nvidia-smi", [
+// In the background: the page asks every few seconds, and waiting for nvidia-smi would hold everything else up
+// (including a reply as it streams).
+function getGpuStats(): Promise<GpuStats | null> {
+  return new Promise(resolve => {
+    execFile("nvidia-smi", [
       "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total",
       "--format=csv,noheader,nounits"
-    ], { encoding: "utf8", timeout: 3000 });
-
-    const [util, temp, used, total] = output.trim().split(",").map(s => parseFloat(s.trim()));
-    if ([util, temp, used, total].some(Number.isNaN)) return null;
-
-    return { utilizationPercent: util, temperatureC: temp, vramUsedMB: used, vramTotalMB: total };
-  } catch {
-    // No NVIDIA GPU, driver not installed, or nvidia-smi not on PATH.
-    return null;
-  }
+    ], { encoding: "utf8", timeout: 3000, windowsHide: true }, (err, output) => {
+      // An error means no NVIDIA GPU, no driver, or nvidia-smi not on PATH.
+      const [util, temp, used, total] = err ? [] : String(output).trim().split(",").map(s => parseFloat(s.trim()));
+      if ([util, temp, used, total].some(v => v === undefined || Number.isNaN(v))) return resolve(null);
+      resolve({ utilizationPercent: util, temperatureC: temp, vramUsedMB: used, vramTotalMB: total });
+    });
+  });
 }
 
 // Real, live data (actual file sizes of models already pulled) — same
@@ -1653,7 +1652,7 @@ function getGpuName(): string | null {
 
 async function runSpeedBenchmark(models: string[]): Promise<string> {
   const pulled = await listPulledModels();
-  const vramBytes = (getGpuStats()?.vramTotalMB ?? 0) * 1024 * 1024;
+  const vramBytes = ((await getGpuStats())?.vramTotalMB ?? 0) * 1024 * 1024;
   const results: BenchmarkResult[] = [];
   for (const m of models) {
     console.log(`[benchmark] Running ${m}...`);
@@ -4588,7 +4587,7 @@ app.get('/api/hud-metrics', async (_, res) => {
     fusionAvailable: fusionHealthy,
     services,
     printer: { installed: isBambuConnectInstalled() },
-    gpu: getGpuStats(),
+    gpu: await getGpuStats(),
     proactiveGreeting,
     agentProgress: getAgentProgress()
   });
@@ -4646,7 +4645,7 @@ app.post('/api/agent/run', async (req, res) => {
 // in registration order, and :id matches any literal segment (including
 // "overview"), so the wildcard route would otherwise swallow this one.
 app.get('/api/models/overview', async (_, res) => {
-  const gpu = getGpuStats();
+  const gpu = await getGpuStats();
   const pulled = await listPulledModels();
   const recommendation = buildModelRecommendationData(pulled, gpu);
 
@@ -4866,8 +4865,8 @@ app.post('/api/models/:id/undo', async (req, res) => {
 // same getGpuStats() the chat-based "what's my GPU" intent uses, just as a
 // plain REST endpoint the frontend can poll on panel-open without needing
 // to phrase a chat message.
-app.get('/api/hardware', (_, res) => {
-  res.json({ gpu: getGpuStats() });
+app.get('/api/hardware', async (_, res) => {
+  res.json({ gpu: await getGpuStats() });
 });
 
 // API: the system panel's live comparison section — same runModelComparison
@@ -5770,6 +5769,7 @@ app.post('/api/chat', async (req, res) => {
   const lastLine = conversationHistory[conversationHistory.length - 1] ?? "";
   const mailRequest = hasAttachedImage ? null : parseMailRequest(message, { hasList: lastLine === `Assistant: ${MAIL_LIST_MARK}`, hasOpen: lastLine === `Assistant: ${MAIL_OPEN_MARK}` });
   if (mailRequest) {
+    setTraceIntent("EMAIL");
     const mailReply = (reply: string, kept: string) => {
       conversationHistory.push(`User${channelTag}: ${message}`);
       conversationHistory.push(`Assistant${channelTag}: ${kept}`);
@@ -8080,7 +8080,7 @@ Now generate code for this request: "${message}"`;
       ];
       const healthyCount = statusServices.filter(s => s.healthy).length;
       const coreIntegrityPercent = (healthyCount / statusServices.length) * 100;
-      const gpu = getGpuStats();
+      const gpu = await getGpuStats();
 
       recallContext = `--- LIVE SYSTEM STATUS ---\n` +
         `Core Integrity: ${coreIntegrityPercent.toFixed(2)}% (${healthyCount}/${statusServices.length} services healthy)\n` +
@@ -8118,7 +8118,7 @@ Now generate code for this request: "${message}"`;
       console.log(recallContext);
     } else if (looksLikeHardwareQuery) {
       console.log("FETCHING LIVE HARDWARE STATS");
-      const gpu = getGpuStats();
+      const gpu = await getGpuStats();
       const hardwareFact = gpu
         ? `GPU: NVIDIA card detected. VRAM: ${gpu.vramUsedMB}MB used / ${gpu.vramTotalMB}MB total (${(gpu.vramTotalMB / 1024).toFixed(1)}GB total). Utilization: ${gpu.utilizationPercent}%. Temperature: ${gpu.temperatureC}°C.`
         : "No NVIDIA GPU was detected (or nvidia-smi isn't on PATH) — this only supports NVIDIA cards right now, the same limitation the HUD's own GPU stats have.";
@@ -8130,7 +8130,7 @@ Now generate code for this request: "${message}"`;
       console.log(recallContext);
     } else if (looksLikeModelRecommendQuery) {
       console.log("FETCHING MODEL RECOMMENDATION DATA");
-      const gpu = getGpuStats();
+      const gpu = await getGpuStats();
       const pulled = await listPulledModels();
       const recommendation = buildModelRecommendationData(pulled, gpu);
 
