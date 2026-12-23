@@ -2,7 +2,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { createMailDesk, htmlToText, indexMbox, parseMailRequest, parseMessage, summaryPrompt, tidy } from "../mail";
+import { createMailbox, createMailDesk, htmlToText, indexMbox, parseMailRequest, parseMessage, summaryPrompt, tidy } from "../mail";
 
 let failures = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) { failures++; console.log(`FAIL ${name} ${detail}`); } };
@@ -88,9 +88,39 @@ check("after a list, ordinary talk is left alone", kind("what is the capital of 
   check("the file is left exactly as it was", fs.readFileSync(file).equals(buf));
   fs.rmSync(dir, { recursive: true, force: true });
 
+  // ---- big inboxes are read in pieces, and only new mail is read again ----
+  const big = fs.mkdtempSync(path.join(os.tmpdir(), "noah-mail-big-"));
+  const bigFile = path.join(big, "INBOX");
+  const filler = "x".repeat(70) + "\r\nFrom here on it's just text\r\n";
+  const many = Array.from({ length: 60 }, (_, i) => msg([date(1 + (i % 20), 1 + (i % 20)), `From: P${i} <p${i}@x.example>`, `Subject: number ${i}`, `Message-ID: <big${i}@x>`], [filler.repeat(i % 9 === 0 ? 2500 : 20)])).join("");
+  fs.writeFileSync(bigFile, many, "latin1");
+  const whole = indexMbox(Buffer.from(many, "latin1"), bigFile).map(h => `${h.start}-${h.end} ${h.subject}`).sort().join("\n");
+  for (const size of [70_000, 131_072, 1_000_000]) {
+    const got = (await createMailbox(() => [bigFile], size).headers()).map(h => `${h.start}-${h.end} ${h.subject}`).sort().join("\n");
+    check(`reading in ${size}-byte pieces finds the same messages`, got === whole, `${got.split("\n").length} vs ${whole.split("\n").length}`);
+  }
+  const growing = createMailbox(() => [bigFile], 70_000);
+  check("before new mail", (await growing.headers()).length === 60);
+  fs.appendFileSync(bigFile, msg([date(22, 14), "From: New <new@x.example>", "Subject: just arrived", "Message-ID: <new@x>"], ["hello there, this is new"]), "latin1");
+  const after = await growing.headers();
+  check("new mail is picked up", after.length === 61 && after[0].subject === "just arrived" && growing.body(after[0]).text.includes("this is new"), String(after.length));
+  // delete one already read (marked in place, as Thunderbird does), then more mail arrives
+  const marked = msg([date(23, 10), "From: Gone <gone@x.example>", "Subject: to be deleted", "Message-ID: <gone@x>"], ["bye"]);
+  fs.appendFileSync(bigFile, marked + msg([date(23, 11), "From: Later <later@x.example>", "Subject: later one", "Message-ID: <later@x>"], ["later"]), "latin1");
+  check("the marked message is listed at first", (await growing.headers()).some(h => h.subject === "to be deleted"));
+  const text = fs.readFileSync(bigFile, "latin1"), where = text.lastIndexOf("X-Mozilla-Status: 0001", text.indexOf("Subject: to be deleted"));
+  fs.writeFileSync(bigFile, text.slice(0, where) + "X-Mozilla-Status: 0009" + text.slice(where + 22), "latin1");
+  fs.appendFileSync(bigFile, msg([date(23, 12), "From: Last <last@x.example>", "Subject: last one", "Message-ID: <last@x>"], ["last"]), "latin1");
+  const left = (await growing.headers()).map(h => h.subject);
+  check("a message deleted since is dropped", !left.includes("to be deleted") && left.includes("later one") && left[0] === "last one", left.slice(0, 3).join(" | "));
+  fs.writeFileSync(bigFile, mbox, "latin1");
+  check("a rewritten file is read again from the start", (await growing.headers()).length === 4);
+  fs.rmSync(big, { recursive: true, force: true });
+
   // ---- wiring ----
   const src = fs.readFileSync(path.join(__dirname, "..", "mail.ts"), "utf8");
-  check("mail.ts can't write, send or connect", !/writeFile|appendFile|unlink|rename|truncate|createWriteStream|fetch\(|\bnet\b|smtp|imap:\/\//i.test(src));
+  check("mail.ts can't write, send or connect", !/writeFile|appendFile|unlink|rename|truncate|createWriteStream|\.write\(|fetch\(|\bnet\b|smtp|imap:\/\//i.test(src));
+  check("every file is opened for reading only", [...src.matchAll(/(?:openSync|promises\.open)\([^)]*\)/g)].every(m => /"r"\)$/.test(m[0])));
   const server = fs.readFileSync(path.join(__dirname, "..", "server.ts"), "utf8");
   const block = server.slice(server.indexOf("// --- Email, read only"), server.indexOf("// --- What is this message about?"));
   check("off unless switched on, owner only, never over Telegram", block.includes("!noahSettings.emailEnabled") && block.includes("adminDeniedReply(\"Your email\")") && block.includes('channel === "telegram"'));
